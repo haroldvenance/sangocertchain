@@ -1,0 +1,24 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.bak
+
+# Node
+node_modules/
+dist/
+build/
+
+# Contracts
+contracts/artifacts/
+contracts/node_modules/
+contracts/cache/
+
+# Logs / cache
+*.log
+.DS_Store
+.cache/
+
+# Snapshots
+*.tar.gz
+sct-snapshot-*/
