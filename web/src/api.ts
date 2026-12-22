@@ -9,7 +9,7 @@ export class ApiError extends Error {
   }
 }
 
-let activeOrg: string | null = localStorage.getItem('sct_org');
+let activeOrg: string | null = typeof localStorage === 'undefined' ? null : localStorage.getItem('sct_org');
 export const setActiveOrg = (id: string) => {
   activeOrg = id;
   localStorage.setItem('sct_org', id);
@@ -19,7 +19,7 @@ export interface ApiOptions {
   signal?: AbortSignal;
 }
 
-export async function api<T = any>(
+async function realApi<T = any>(
   method: string,
   path: string,
   body?: unknown,
@@ -64,6 +64,8 @@ export async function api<T = any>(
   const ct = res.headers.get('content-type') ?? '';
   return (ct.includes('json') ? res.json() : res.blob()) as Promise<T>;
 }
+
+export const api = realApi;
 
 export const get = <T = any>(p: string, signal?: AbortSignal) =>
   api<T>('GET', p, undefined, { signal });

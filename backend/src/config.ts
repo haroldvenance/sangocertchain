@@ -114,15 +114,27 @@ export const config = {
   limits: {
     csvMaxBytes: num(env.CSV_MAX_BYTES, 2 * 1024 * 1024),
     csvMaxRows: num(env.CSV_MAX_ROWS, 500),
+    xlsxMaxBytes: num(env.XLSX_MAX_BYTES, 5 * 1024 * 1024),
     pdfVerifyMaxBytes: num(env.PDF_VERIFY_MAX_BYTES, 10 * 1024 * 1024),
     docMaxBytes: num(env.ORG_DOC_MAX_BYTES, 5 * 1024 * 1024),
     portalLinkDays: num(env.PORTAL_LINK_DAYS, 30),
     loginPerMinute: num(env.LOGIN_RATE_MAX, 10),
+    // Document propre de l'organisme (PDF/PNG/JPEG sur lequel on appose le QR de vérification)
+    customDocMaxBytes: num(env.CUSTOM_DOC_MAX_BYTES, 10 * 1024 * 1024),
+    customDocMaxPages: num(env.CUSTOM_DOC_MAX_PAGES, 20),
+    // Espace bénéficiaire (identité globale)
+    portalActivationDays: num(env.PORTAL_ACTIVATION_DAYS, 7),
+    portalSessionHours: num(env.PORTAL_SESSION_HOURS, 12),
+    identityCheckPerMinute: num(env.IDENTITY_CHECK_RATE_MAX, 30),
+    identityTokenMinutes: num(env.IDENTITY_TOKEN_MINUTES, 15),
   },
 };
 
 export const SESSION_COOKIE = config.cookiePrefixed ? '__Host-sct_session' : 'sct_session';
 export const SESSION_COOKIE_ALIASES = config.cookiePrefixed ? [SESSION_COOKIE, 'sct_session'] : [SESSION_COOKIE];
+// Session de l'espace BÉNÉFICIAIRE : cookie distinct, jamais mélangé à la session organisme.
+export const PORTAL_COOKIE = config.cookiePrefixed ? '__Host-sct_portal' : 'sct_portal';
+export const PORTAL_COOKIE_ALIASES = config.cookiePrefixed ? [PORTAL_COOKIE, 'sct_portal'] : [PORTAL_COOKIE];
 
 export function assertProductionConfig(): string[] {
   const problems: string[] = [];

@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, GetObjectCommand, HeadBucketCommand, CreateBucketCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadBucketCommand, CreateBucketCommand } from '@aws-sdk/client-s3';
 import { config } from './config.js';
 import { E } from './errors.js';
 import { log } from './logger.js';
@@ -49,6 +49,10 @@ export async function getObject(key: string): Promise<Buffer> {
     const r = await s3.send(new GetObjectCommand({ Bucket: config.s3.bucket, Key: key }));
     return Buffer.from(await r.Body!.transformToByteArray());
   } catch { throw E.storage(); }
+}
+export async function deleteObject(key: string): Promise<void> {
+  try { await s3.send(new DeleteObjectCommand({ Bucket: config.s3.bucket, Key: key })); }
+  catch { throw E.storage(); }
 }
 export async function ensureBucket(): Promise<void> {
   try { await s3.send(new HeadBucketCommand({ Bucket: config.s3.bucket })); }

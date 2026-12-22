@@ -7,7 +7,7 @@ import { LruCache } from '../lru.js';
 export type VerifyStatus = 'AUTHENTIC_ACTIVE' | 'REVOKED' | 'REPLACED' | 'PENDING' | 'ALTERED' | 'UNKNOWN' | 'UNAVAILABLE';
 export interface VerifyResult {
   status: VerifyStatus; publicId?: string; integrity: 'CONFIRMED' | 'ALTERED' | 'NOT_CHECKED'; reason?: string;
-  issuer?: string; certificateType?: string; issueDate?: string; beneficiaryName?: string; replacedBy?: string;
+  issuer?: string; certificateType?: string; issueDate?: string; replacedBy?: string; publicPreviewAvailable?: boolean;
   proof?: { anchorStatus: string; transactionHash?: string | null; explorerUrl?: string | null; anchoredAt?: string | null; contractAddress?: string | null };
   checkedAt: string;
 }
@@ -26,11 +26,10 @@ export async function verifyCertificate(publicId: string, fileHashHex?: string, 
   if (!PUBLIC_ID_RE.test(publicId)) return unknown();
 
   const row = await sys(async (c) => (await c.query(
-    `SELECT c.id, c.organization_id, c.public_id, c.business_status, c.issue_date, c.replaced_by_certificate_id,
-            o.legal_name, o.trade_name, o.disclose_beneficiary_name, ct.name AS type_name, b.first_name, b.last_name,
+    `SELECT c.id, c.organization_id, c.public_id, c.business_status, c.document_source, c.issue_date, c.replaced_by_certificate_id,
+            o.legal_name, o.trade_name, ct.name AS type_name,
             d.sha256_hash, a.anchor_status, a.transaction_hash, a.confirmed_at, a.contract_address, r.public_id AS replaced_public_id
      FROM certificates c JOIN organizations o ON o.id=c.organization_id JOIN certificate_types ct ON ct.id=c.certificate_type_id
-     JOIN beneficiaries b ON b.id=c.beneficiary_id
      LEFT JOIN certificate_documents d ON d.certificate_id=c.id AND d.is_final
      LEFT JOIN blockchain_anchors a ON a.certificate_id=c.id
      LEFT JOIN certificates r ON r.id=c.replaced_by_certificate_id
@@ -43,8 +42,7 @@ export async function verifyCertificate(publicId: string, fileHashHex?: string, 
 
   const base: VerifyResult = {
     status: 'PENDING', publicId: row.public_id, integrity: 'NOT_CHECKED', issuer: row.trade_name || row.legal_name,
-    certificateType: row.type_name, issueDate: row.issue_date,
-    beneficiaryName: row.disclose_beneficiary_name ? `${row.first_name} ${row.last_name}` : undefined,
+    certificateType: row.type_name, issueDate: row.issue_date, publicPreviewAvailable: row.document_source === 'TEMPLATE',
     proof: { anchorStatus: row.anchor_status ?? 'PENDING', transactionHash: row.transaction_hash, contractAddress: row.contract_address,
       explorerUrl: row.transaction_hash && config.chain.explorerTxUrl ? config.chain.explorerTxUrl + row.transaction_hash : null,
       anchoredAt: row.confirmed_at?.toISOString?.() ?? null },

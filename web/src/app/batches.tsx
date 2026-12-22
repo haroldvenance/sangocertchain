@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { api, download, get, post } from '../api';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { api, ApiError, download, get, post } from '../api';
 import { useAuth } from '../auth';
 import {
-  Alert, Badge, Empty, ErrorBox, Loading, PageHead, fmtDateTime,
+  Alert, Badge, Empty, ErrorBox, Icon, Loading, PageHead, StatCard, Stepper, fmtDateTime,
 } from '../ui';
 import { useAsync } from '../ui/hooks';
+import { useTranslation } from '../i18n';
 
 interface BatchRow {
   original_filename: string;
@@ -27,6 +28,10 @@ export function Batches() {
   );
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [over, setOver] = useState(false);
+  const { lang } = useTranslation();
+  const fr = lang === 'fr';
+  const steps = fr ? ['Fichier', 'Validation', 'Aperçu', 'Émission'] : ['File', 'Validation', 'Preview', 'Issuance'];
 
   useEffect(() => {
     const t = setInterval(reload, 8000);
@@ -35,8 +40,12 @@ export function Batches() {
   }, []);
 
   const upload = async (f: File) => {
-    setBusy(true);
     setErr(null);
+    if (!/\.xlsx$/i.test(f.name)) {
+      setErr(new ApiError(400, 'CLIENT_FILE_TYPE', fr ? 'Utilisez le gabarit Excel (.xlsx). Téléchargez-le avec le bouton ci-dessus, remplissez-le, puis importez-le.' : 'Use the Excel template (.xlsx). Download it with the button above, fill it in, then import it.'));
+      return;
+    }
+    setBusy(true);
     try {
       const fd = new FormData();
       fd.append('file', f);
@@ -51,35 +60,82 @@ export function Batches() {
 
   return (
     <>
-      <PageHead title="Imports CSV" sub="Émettez plusieurs certificats à partir d’un fichier CSV.">
+      <PageHead
+        title={fr ? 'Import en masse' : 'Bulk import'}
+        sub={fr ? 'Émettez plusieurs certificats d’un coup à partir d’un gabarit Excel.' : 'Issue many certificates at once from an Excel template.'}
+      >
         {can('csv.import') && (
           <button
             type="button"
-            className="btn secondary"
-            onClick={() => download('/batches/template.csv', 'modele-import.csv')}
+            className="btn"
+            onClick={() => download('/import-templates/beneficiaries.xlsx', 'gabarit-import-sangocertchain.xlsx').catch(setErr)}
           >
-            Télécharger le modèle
+            <Icon name="download" size={18} />
+            {fr ? 'Télécharger le gabarit Excel' : 'Download Excel template'}
           </button>
         )}
       </PageHead>
 
       {can('csv.import') && (
-        <div className="card" style={{ marginBottom: 18 }}>
-          <h3>Importer un fichier</h3>
-          <p className="muted small">
-            UTF-8, séparateur virgule, 500 lignes maximum. Chaque ligne est contrôlée
-            avant toute émission ; rien n’est émis sans votre confirmation.
-          </p>
-          <ErrorBox e={err} />
-          <input
-            type="file"
-            accept=".csv,text/csv"
-            disabled={busy}
-            onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])}
-            aria-label="Choisir le fichier CSV à importer"
-          />
-          {busy && <div className="small muted">Analyse du fichier…</div>}
-        </div>
+        <>
+          <Stepper steps={steps} current={1} />
+          <div className="import-grid" style={{ marginBottom: 24 }}>
+            <div
+              className={`drop ${over ? 'over' : ''}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setOver(true);
+              }}
+              onDragLeave={() => setOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setOver(false);
+                const f = e.dataTransfer.files[0];
+                if (f && !busy) upload(f);
+              }}
+            >
+              <span className="drop-ico"><Icon name="fileCsv" size={30} /></span>
+              <p><strong>{fr ? 'Glissez-déposez votre gabarit Excel rempli' : 'Drag and drop your filled Excel template'}</strong></p>
+              <p className="muted small">{fr ? 'ou cliquez pour le sélectionner' : 'or click to select it'}</p>
+              <p className="muted small">{fr ? 'Fichier .xlsx — 500 lignes maximum. Rien n’est émis avant votre confirmation.' : '.xlsx file — 500 rows max. Nothing is issued before you confirm.'}</p>
+              <ErrorBox e={err} />
+              <label className={`btn${busy ? ' secondary' : ''}`} style={{ width: 'auto', marginBottom: 0 }}>
+                <Icon name="upload" size={17} />
+                {busy ? (fr ? 'Analyse du fichier…' : 'Analyzing file…') : fr ? 'Choisir un fichier' : 'Choose a file'}
+                <input
+                  type="file"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  hidden
+                  disabled={busy}
+                  onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])}
+                  aria-label="Choisir le gabarit Excel à importer"
+                />
+              </label>
+            </div>
+
+            <div className="card">
+              <h3>{fr ? 'Comment ça marche' : 'How it works'}</h3>
+              <ol className="how-steps">
+                <li><b>{fr ? 'Téléchargez' : 'Download'}</b> {fr ? 'le gabarit : il est réutilisable à chaque import.' : 'the template: reusable for every import.'}</li>
+                <li><b>{fr ? 'Remplissez' : 'Fill in'}</b> {fr ? 'une ligne par certificat.' : 'one row per certificate.'}</li>
+                <li><b>{fr ? 'Importez' : 'Import'}</b> {fr ? 'puis contrôlez l’aperçu ligne par ligne avant de confirmer.' : 'then check the row-by-row preview before confirming.'}</li>
+              </ol>
+              <div className="legend-chips" aria-label={fr ? 'Couleurs des colonnes' : 'Column colors'}>
+                <span className="chip req">{fr ? 'Obligatoire' : 'Required'}</span>
+                <span className="chip rec">{fr ? 'Recommandé' : 'Recommended'}</span>
+                <span className="chip opt">{fr ? 'Facultatif' : 'Optional'}</span>
+              </div>
+              <ul className="cols-list" style={{ marginTop: 12 }}>
+                <li>{fr ? 'La date de naissance est obligatoire : une personne déjà connue est rattachée à votre organisme, jamais dupliquée.' : 'Date of birth is required: a person already known is linked to your organization, never duplicated.'}</li>
+                <li>{fr ? '1 crédit par certificat émis (définitif).' : '1 credit per issued certificate (final).'}</li>
+              </ul>
+              <p className="muted small" style={{ marginTop: 12 }}>
+                {fr ? 'Peu de certificats ? ' : 'Only a few certificates? '}
+                <Link to="/app/certificats/nouveau">{fr ? 'Utilisez la saisie manuelle.' : 'Use manual entry.'}</Link>
+              </p>
+            </div>
+          </div>
+        </>
       )}
 
       <ErrorBox e={error} />
@@ -92,7 +148,7 @@ export function Batches() {
         </div>
       ) : data ? (
         <div className="table-wrap">
-          <table aria-label="Historique des imports CSV">
+          <table aria-label="Historique des imports">
             <thead>
               <tr>
                 <th scope="col">Fichier</th>
@@ -137,12 +193,20 @@ interface BatchDetailData {
   rows: {
     row_number: number;
     raw_data: { first_name: string; last_name: string; title: string };
+    normalized_data?: { identity_status?: 'NONE' | 'SAME_PERSON'; person_identifier?: string } | null;
     validation_status: string;
     error_details: { field?: string; message: string }[];
     processing_status: string | null;
     processing_error: string | null;
   }[];
 }
+
+/** Libellés des colonnes du gabarit Excel (les erreurs parlent le langage de la feuille, pas de la base). */
+const FIELD_LABEL: Record<string, string> = {
+  certificate_type_code: 'Type de certificat', first_name: 'Prénom', last_name: 'Nom', birth_date: 'Date de naissance', email: 'E-mail', phone: 'Téléphone',
+  title: 'Intitulé du certificat', issue_date: 'Date d’émission', start_date: 'Date de début', end_date: 'Date de fin', grade_or_mention: 'Mention',
+  description: 'Description', signatory_name: 'Signataire', signatory_title: 'Fonction du signataire', external_reference: 'Référence interne',
+};
 
 export function BatchDetail() {
   const { id = '' } = useParams();
@@ -153,6 +217,8 @@ export function BatchDetail() {
   );
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const { lang } = useTranslation();
+  const [filter, setFilter] = useState<'all' | 'fix' | 'check'>('all');
 
   useEffect(() => {
     if (b && ['QUEUED', 'PROCESSING'].includes(b.batch_status)) {
@@ -179,6 +245,11 @@ export function BatchDetail() {
   if (!b) return null;
 
   const short = b.valid_rows > b.creditsAvailable;
+  const stepNow =
+    b.batch_status === 'VALIDATED' || b.batch_status === 'AWAITING_APPROVAL' ? 3
+    : ['QUEUED', 'PROCESSING'].includes(b.batch_status) ? 4
+    : 5; // terminé → toutes les étapes cochées
+  const stepLabels = lang === 'fr' ? ['Fichier', 'Validation', 'Aperçu', 'Émission'] : ['File', 'Validation', 'Preview', 'Issuance'];
 
   return (
     <>
@@ -190,23 +261,13 @@ export function BatchDetail() {
       </PageHead>
       <ErrorBox e={err} />
 
-      <div className="grid g4" style={{ marginBottom: 16 }}>
-        <div className="card stat">
-          <span className="n">{b.total_rows}</span>
-          <span className="l">Lignes</span>
-        </div>
-        <div className="card stat">
-          <span className="n" style={{ color: 'var(--success)' }}>{b.valid_rows}</span>
-          <span className="l">Valides</span>
-        </div>
-        <div className="card stat">
-          <span className="n" style={{ color: 'var(--danger)' }}>{b.invalid_rows}</span>
-          <span className="l">Invalides</span>
-        </div>
-        <div className="card stat">
-          <span className="n" style={{ color: 'var(--warning)' }}>{b.duplicate_rows}</span>
-          <span className="l">Doublons</span>
-        </div>
+      <Stepper steps={stepLabels} current={stepNow} />
+
+      <div className="stats">
+        <StatCard icon="list" tone="slate" value={b.total_rows} label="Lignes" />
+        <StatCard icon="checkCircle" tone="green" value={b.valid_rows} label="Valides" />
+        <StatCard icon="xCircle" tone="red" value={b.invalid_rows} label="Invalides" />
+        <StatCard icon="copy" tone="amber" value={b.duplicate_rows} label="Doublons" />
       </div>
 
       {b.batch_status === 'VALIDATED' && (
@@ -259,41 +320,74 @@ export function BatchDetail() {
         </div>
       )}
 
-      <div className="row between" style={{ marginBottom: 10 }}>
-        <h2 style={{ margin: 0 }}>Détail des lignes</h2>
-        <button
-          type="button"
-          className="btn secondary sm"
-          onClick={() => download(`/batches/${id}/report.csv`, 'rapport-lot.csv')}
-        >
-          Rapport CSV
-        </button>
-      </div>
+      {(() => {
+        const toFix = b.rows.filter((r) => r.validation_status !== 'VALID').length;
+        const toCheck = b.rows.filter((r) => r.validation_status === 'VALID' && r.normalized_data?.identity_status === 'SAME_PERSON').length;
+        const fr = lang === 'fr';
+        return (
+          <>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <h2 style={{ margin: 0 }}>{fr ? 'Aperçu ligne par ligne' : 'Row-by-row preview'}</h2>
+              <button type="button" className="btn secondary sm" onClick={() => download(`/batches/${id}/report.xlsx`, 'rapport-import.xlsx')}>
+                <Icon name="download" size={16} />
+                {toFix > 0 ? (fr ? 'Lignes à corriger (Excel)' : 'Rows to fix (Excel)') : fr ? 'Rapport (Excel)' : 'Report (Excel)'}
+              </button>
+            </div>
+            {toFix > 0 && (
+              <Alert kind="warning">
+                {fr
+                  ? `${toFix} ligne(s) à corriger. Téléchargez le fichier « lignes à corriger », corrigez-le dans Excel puis réimportez-le tel quel : les lignes valides ne seront pas perdues, vous pouvez aussi confirmer seulement les lignes valides.`
+                  : `${toFix} row(s) to fix. Download the “rows to fix” file, correct it in Excel, then re-import it as is. You can also confirm only the valid rows.`}
+              </Alert>
+            )}
+            <div className="tabs" role="group" aria-label={fr ? 'Filtrer les lignes' : 'Filter rows'}>
+              <button type="button" aria-selected={filter === 'all'} onClick={() => setFilter('all')}>{fr ? 'Toutes' : 'All'} ({b.rows.length})</button>
+              <button type="button" aria-selected={filter === 'fix'} onClick={() => setFilter('fix')}>{fr ? 'À corriger' : 'To fix'} ({toFix})</button>
+              <button type="button" aria-selected={filter === 'check'} onClick={() => setFilter('check')}>{fr ? 'Personnes déjà connues' : 'Known people'} ({toCheck})</button>
+            </div>
+          </>
+        );
+      })()}
 
       <div className="table-wrap">
         <table aria-label="Détail des lignes du lot">
           <thead>
             <tr>
-              <th scope="col">Ligne</th>
+              <th scope="col">{lang === 'fr' ? 'Ligne Excel' : 'Excel row'}</th>
               <th scope="col">Bénéficiaire</th>
               <th scope="col">Intitulé</th>
+              <th scope="col">{lang === 'fr' ? 'Identité' : 'Identity'}</th>
               <th scope="col">Contrôle</th>
               <th scope="col">Traitement</th>
             </tr>
           </thead>
           <tbody>
-            {b.rows.map((r) => (
-              <tr key={r.row_number}>
+            {b.rows
+              .filter((r) => filter === 'all' || (filter === 'fix' ? r.validation_status !== 'VALID' : r.validation_status === 'VALID' && r.normalized_data?.identity_status === 'SAME_PERSON'))
+              .map((r) => (
+              <tr key={r.row_number} className={r.validation_status !== 'VALID' ? 'row-err' : r.normalized_data?.identity_status === 'SAME_PERSON' ? 'row-warn' : 'row-ok'}>
                 <td>{r.row_number}</td>
                 <td>
                   {r.raw_data.first_name} {r.raw_data.last_name}
                 </td>
                 <td>{r.raw_data.title}</td>
                 <td>
+                  {r.normalized_data?.identity_status === 'SAME_PERSON' ? (
+                    <>
+                      <span className="badge warning">{lang === 'fr' ? 'Même personne' : 'Same person'}</span>
+                      <div className="small muted">{lang === 'fr' ? 'rattachée à ' : 'linked to '}<span className="mono">{r.normalized_data.person_identifier}</span></div>
+                    </>
+                  ) : r.normalized_data?.identity_status === 'NONE' ? (
+                    <span className="badge info">{lang === 'fr' ? 'Nouvelle personne' : 'New person'}</span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+                <td>
                   <Badge s={r.validation_status} />
                   {r.error_details.map((e, i) => (
                     <div key={i} className="small" style={{ color: 'var(--danger)' }}>
-                      {e.field ? `${e.field} : ` : ''}
+                      {e.field ? `${FIELD_LABEL[e.field] ?? e.field} : ` : ''}
                       {e.message}
                     </div>
                   ))}

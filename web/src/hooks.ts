@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 
 /** Détecte la perte de connexion réseau via les événements `online`/`offline`. */
 export function useOffline(): boolean {
-  const [offline, setOffline] = useState(
-    typeof navigator !== 'undefined' ? !navigator.onLine : false,
+  const prerendered = typeof document !== 'undefined' && document.getElementById('root')?.getAttribute('data-prerendered') === 'true';
+  const [offline, setOffline] = useState(() =>
+    prerendered ? false : typeof navigator !== 'undefined' ? !navigator.onLine : false,
   );
   useEffect(() => {
     const on = () => setOffline(false);
     const off = () => setOffline(true);
+    if (typeof navigator !== 'undefined') setOffline(!navigator.onLine);
     window.addEventListener('online', on);
     window.addEventListener('offline', off);
     return () => {

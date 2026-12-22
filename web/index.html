@@ -3,45 +3,47 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!-- ================= SEO ================= -->
+    <title>SangoCertChain — Émettez des certificats numériques infalsifiables</title>
     <meta
       name="description"
-      content="SangoCertChain — émission et vérification de certificats numériques infalsifiables."
+      content="Ne laissez plus jamais un diplôme être falsifié. Émettez et vérifiez des attestations numériques infalsifiables en 5 secondes grâce à la blockchain. Simple, rapide et sécurisé."
     />
+    <meta
+      name="keywords"
+      content="certificat numérique, attestation numérique, blockchain, vérification QR code, diplôme numérique, SangoCertChain"
+    />
+    <meta name="author" content="SangoTech" />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://sangocertchain.sangotech.net/" />
+
+    <!-- ================= COULEURS ================= -->
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#173B67" />
-    <link
-      rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23173B67'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11' stroke='%2316A6A1' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
-    />
-    <link rel="preload" as="image" href="/SangoCertChain.png" />
-    <title>SangoCertChain</title>
-    <!--
-      Anti-FOUC : lit localStorage + prefers-color-scheme AVANT le chargement du CSS
-      et pose `data-theme` sur <html>. Le même calcul est refait dans theme.ts
-      (idempotent) pour brancher le listener système.
-    -->
-    <script>
-      (function () {
-        try {
-          var stored = localStorage.getItem('sct_theme');
-          var prefersDark =
-            window.matchMedia &&
-            window.matchMedia('(prefers-color-scheme: dark)').matches;
-          var theme =
-            stored === 'light' || stored === 'dark'
-              ? stored
-              : prefersDark
-                ? 'dark'
-                : 'light';
-          document.documentElement.setAttribute('data-theme', theme);
-          document.documentElement.style.colorScheme = theme;
-          var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0F1115' : '#173B67');
-        } catch (e) {
-          document.documentElement.setAttribute('data-theme', 'light');
-        }
-      })();
-    </script>
+    <meta name="theme-color" content="#4C1D95" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0B0920" />
+
+    <!-- ================= FAVICON ================= -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+
+    <!-- ================= OPEN GRAPH (Partage) ================= -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="SangoCertChain" />
+    <meta property="og:title" content="SangoCertChain — La confiance absolue sur vos diplômes" />
+    <meta property="og:description" content="Des attestations numériques infalsifiables et vérifiables en 5 secondes. Aucune donnée personnelle sur la blockchain." />
+    <meta property="og:url" content="https://sangocertchain.sangotech.net/" />
+    <meta property="og:image" content="https://sangocertchain.sangotech.net/og-image.jpg" />
+    
+    <!-- ================= TWITTER ================= -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="SangoCertChain — La confiance absolue" />
+    <meta name="twitter:description" content="Émettez des certificats et attestations numériques infalsifiables en 5 secondes." />
+    <meta name="twitter:image" content="https://sangocertchain.sangotech.net/og-image.jpg" />
+
+    <!-- ================= ANTI-FOUC : THÈME ================= -->
+    <script src="/theme-bootstrap.js"></script>
   </head>
   <body>
     <div id="root"></div>

@@ -579,7 +579,7 @@ FROM certificate_types WHERE organization_id IS NULL;
 
 -- Plan pilote : valeurs PROVISOIRES. Les tarifs définitifs relèvent de la grille commerciale (V3 §10.2).
 INSERT INTO plans(name, description, price, currency, included_credits, max_members, billing_period)
-VALUES ('Pilote','Plan provisoire pour le pilote — tarifs à définir par la grille commerciale', 0, 'XAF', 100, 10, 'ONE_TIME');
+VALUES ('Pilote 10','Plan provisoire pour le pilote — tarifs à définir par la grille commerciale', 0, 'XAF', 10, 10, 'ONE_TIME');
 
 -- ---------------------------------------------------------------- droits du rôle applicatif
 DO $$

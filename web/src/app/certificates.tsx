@@ -3,9 +3,12 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { download, fieldErr, get, openBlob, patch, post } from '../api';
 import { useAuth } from '../auth';
 import {
-  Alert, Badge, Empty, ErrorBox, Field, Loading, Modal, PageHead, Pager,
+  Alert, Badge, Empty, ErrorBox, Field, Icon, Loading, Modal, PageHead, Pager, StatCard, Stepper,
   fmtDate, fmtDateTime,
 } from '../ui';
+import { useTranslation } from '../i18n';
+import { BeneficiaryModal } from './beneficiary-modal';
+import { DEFAULT_PLACEMENT, QrPlacer, validateDocFile, type QrPlacement } from '../ui/qr-placer';
 import { useAsync, useFocusFirstError, useToast } from '../ui/hooks';
 
 // ---------------------------------------------------------------------------
@@ -49,25 +52,54 @@ export function CertificateList() {
     [page, q, status],
   );
 
+  const { lang } = useTranslation();
+  const fr = lang === 'fr';
+  const stats = useAsync<{ byStatus: { status: string; n: number }[] }>(
+    (signal) => get('/dashboard', signal),
+    [],
+  );
+  const cnt = (st: string) => stats.data?.byStatus.find((x) => x.status === st)?.n ?? 0;
+  const totalAll = stats.data?.byStatus.reduce((a, x) => a + x.n, 0) ?? 0;
+
   return (
     <>
-      <PageHead title="Certificats">
-        <Link className="btn" to="/app/certificats/nouveau">Nouveau certificat</Link>
+      <PageHead
+        title="Certificats"
+        sub={fr ? 'Liste de tous les certificats émis par votre organisation.' : 'All certificates issued by your organization.'}
+      >
+        <Link className="btn" to="/app/certificats/nouveau">
+          <Icon name="plus" size={18} />
+          Nouveau certificat
+        </Link>
       </PageHead>
 
-      <div className="row" style={{ marginBottom: 14 }}>
-        <input
-          style={{ maxWidth: 340 }}
-          placeholder="Rechercher (nom, référence, intitulé)…"
-          value={q}
-          onChange={(e) => {
-            setQ(e.target.value);
-            setPage(1);
-          }}
-          aria-label="Rechercher"
-        />
+      {stats.data && (
+        <div className="stats s3">
+          <StatCard icon="file" tone="violet" value={totalAll} label="Total" />
+          <StatCard icon="checkCircle" tone="green" value={cnt('ISSUED')} label={fr ? 'Validés' : 'Valid'} />
+          <StatCard
+            icon={cnt('REVOKED') > 0 ? 'xCircle' : 'clock'}
+            tone={cnt('REVOKED') > 0 ? 'red' : 'amber'}
+            value={cnt('REVOKED') > 0 ? cnt('REVOKED') : cnt('PENDING_APPROVAL')}
+            label={cnt('REVOKED') > 0 ? (fr ? 'Révoqués' : 'Revoked') : fr ? 'En attente' : 'Pending'}
+          />
+        </div>
+      )}
+
+      <div className="toolbar">
+        <div className="search">
+          <Icon name="search" size={18} />
+          <input
+            placeholder="Rechercher (nom, référence, intitulé)…"
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Rechercher"
+          />
+        </div>
         <select
-          style={{ maxWidth: 220 }}
           value={status}
           onChange={(e) => {
             setStatus(e.target.value);
@@ -133,6 +165,7 @@ export function CertificateList() {
                   <th scope="col">Date</th>
                   <th scope="col">Statut</th>
                   <th scope="col">Preuve</th>
+                  <th scope="col"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -151,12 +184,24 @@ export function CertificateList() {
                     <td>{fmtDate(c.issue_date)}</td>
                     <td><Badge s={c.business_status} /></td>
                     <td>{c.anchor_status ? <Badge s={c.anchor_status} /> : '—'}</td>
+                    <td>
+                      <div className="row-actions">
+                        <Link
+                          className="act-btn"
+                          to={`/app/certificats/${c.id}`}
+                          aria-label={`Voir ${c.title}`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Icon name="eye" size={17} />
+                        </Link>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <Pager page={page} total={data.total} size={25} onPage={setPage} />
+          <Pager page={page} total={data.total} size={25} onPage={setPage} noun="certificats" />
         </>
       ) : null}
     </>
@@ -190,8 +235,16 @@ const EMPTY_DRAFT = {
   startDate: '',
   endDate: '',
   gradeOrMention: '',
+  duration: '',
+  level: '',
+  skills: '',
+  domain: '',
+  missions: '',
+  academicInstitution: '',
+  academicMajor: '',
   signatoryName: '',
   signatoryTitle: '',
+  showStamp: true, // ✅ NOUVEAU
 };
 
 export function CertificateNew() {
@@ -209,20 +262,85 @@ export function CertificateNew() {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [newBen, setNewBen] = useState(false);
+  const { lang } = useTranslation();
+  const fr = lang === 'fr';
+
+  const [source, setSource] = useState<'TEMPLATE' | 'CUSTOM'>('TEMPLATE');
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [docErr, setDocErr] = useState<string | null>(null);
+  const [placement, setPlacement] = useState<QrPlacement>(() => {
+    try {
+      const raw = localStorage.getItem('sct_qr_placement');
+      return raw ? { ...DEFAULT_PLACEMENT, ...JSON.parse(raw), page: 1 } : DEFAULT_PLACEMENT;
+    } catch {
+      return DEFAULT_PLACEMENT;
+    }
+  });
   useFocusFirstError(err);
 
   const set = (k: keyof typeof f) => (e: any) => setF({ ...f, [k]: e.target.value });
 
+  // FILTRAGE STRICT : On n'affiche QUE les 3 types exacts
+  const allowedTypes = types.data?.filter((t) => {
+    const name = t.name.toLowerCase().trim();
+    const code = t.code.toUpperCase().trim();
+    
+    const targetCodes = ['STAGE_ACAD', 'STAGE_PRO', 'FORMATION'];
+    const targetNames = ['attestation de stage académique', 'attestation de stage professionnel', 'attestation de formation'];
+    
+    return targetCodes.includes(code) || targetNames.includes(name);
+  });
+
+  const selectedType = allowedTypes?.find((t) => t.id === f.certificateTypeId);
+  const typeName = (selectedType?.name || '').toLowerCase();
+  const typeCode = (selectedType?.code || '').toUpperCase();
+  
+  const isAcad = typeName.includes('académique') || typeCode === 'STAGE_ACAD';
+  const isPro = typeName.includes('professionnel') || typeCode === 'STAGE_PRO';
+  const isFormation = typeName === 'attestation de formation' || typeCode === 'FORMATION';
+
+  const pickFile = (file: File | undefined | null) => {
+    if (!file) return;
+    const m = validateDocFile(file, fr);
+    setDocErr(m);
+    if (!m) setDocFile(file);
+  };
+
   const save = async (): Promise<string | null> => {
     setErr(null);
+    const body = {
+      ...f,
+      description: f.description || undefined,
+      startDate: f.startDate || undefined,
+      endDate: f.endDate || undefined,
+      gradeOrMention: f.gradeOrMention || undefined,
+      duration: f.duration || undefined,
+      level: f.level || undefined,
+      skills: f.skills || undefined,
+      domain: f.domain || undefined,
+      missions: f.missions || undefined,
+      academicInstitution: f.academicInstitution || undefined,
+      academicMajor: f.academicMajor || undefined,
+      signatoryName: source === 'CUSTOM' ? undefined : f.signatoryName,
+      signatoryTitle: source === 'CUSTOM' ? undefined : f.signatoryTitle,
+      documentSource: source,
+      showStamp: f.showStamp, // ✅ NOUVEAU
+    };
     try {
-      const r = await post('/certificates', {
-        ...f,
-        description: f.description || undefined,
-        startDate: f.startDate || undefined,
-        endDate: f.endDate || undefined,
-        gradeOrMention: f.gradeOrMention || undefined,
-      });
+      if (source === 'CUSTOM') {
+        if (!docFile) {
+          setDocErr(fr ? 'Ajoutez le document de votre organisme.' : 'Add your organization’s document.');
+          return null;
+        }
+        const fd = new FormData();
+        fd.append('payload', JSON.stringify(body));
+        fd.append('qrPlacement', JSON.stringify(placement));
+        fd.append('document', docFile);
+        const r = await post('/certificates', fd);
+        try { localStorage.setItem('sct_qr_placement', JSON.stringify(placement)); } catch { /* ignore */ }
+        return r.id;
+      }
+      const r = await post('/certificates', body);
       return r.id;
     } catch (e) {
       setErr(e);
@@ -260,6 +378,7 @@ export function CertificateNew() {
   };
 
   const canIssue = can('certificate.issue') || can('certificate.approve');
+  const reqMark = <span style={{ color: 'var(--color-danger-solid)' }}>*</span>;
 
   return (
     <>
@@ -267,12 +386,14 @@ export function CertificateNew() {
         title="Nouveau certificat"
         sub="Renseignez les informations, contrôlez l’aperçu, puis émettez."
       />
-      <form className="card" style={{ maxWidth: 820 }} onSubmit={run('draft')} noValidate>
+      <Stepper steps={['Informations', 'Aperçu PDF', 'Émission']} current={1} />
+      <form className="card" onSubmit={run('draft')} noValidate>
+        <h3>Informations du certificat</h3>
         <ErrorBox e={err} />
 
         <div className="grid g2">
           <Field
-            label="Type de certificat"
+            label={<>Type de certificat {reqMark}</>}
             error={fieldErr(err, 'certificateTypeId')}
             htmlFor="certificateTypeId"
           >
@@ -284,14 +405,23 @@ export function CertificateNew() {
               required
             >
               <option value="">— Choisir —</option>
-              {types.data?.map((t) => (
+              {allowedTypes?.map((t) => (
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>
+            {selectedType && <button
+              type="button"
+              className="btn secondary sm"
+              style={{ marginTop: 8 }}
+              onClick={() => download(`/certificate-types/${selectedType.id}/template.pdf`, `gabarit-${selectedType.code.toLowerCase()}.pdf`).catch(setErr)}
+            >
+              <Icon name="download" size={16} />
+              {fr ? 'Télécharger le gabarit de ce type' : 'Download this type template'}
+            </button>}
           </Field>
 
           <Field
-            label="Bénéficiaire"
+            label={<>Bénéficiaire {reqMark}</>}
             error={fieldErr(err, 'beneficiaryId')}
             htmlFor="beneficiaryId"
           >
@@ -322,7 +452,7 @@ export function CertificateNew() {
           </Field>
         </div>
 
-        <Field label="Intitulé" error={fieldErr(err, 'title')} htmlFor="title">
+        <Field label={<>Intitulé {reqMark}</>} error={fieldErr(err, 'title')} htmlFor="title">
           <input
             id="title"
             name="title"
@@ -333,87 +463,150 @@ export function CertificateNew() {
           />
         </Field>
 
-        <Field label="Description (facultatif)" htmlFor="description">
-          <textarea id="description" name="description" value={f.description} onChange={set('description')} />
-        </Field>
+        {/* CHAMPS DYNAMIQUES */}
+        {isPro && (
+          <div className="grid g2" style={{ background: 'var(--color-bg-subtle)', padding: 16, borderRadius: 8, marginBottom: 16 }}>
+            <Field label="Domaine" htmlFor="domain">
+              <input id="domain" name="domain" value={f.domain} onChange={set('domain')} placeholder="Ex. Marketing et Communication" />
+            </Field>
+            <Field label="Principales missions" htmlFor="missions">
+              <input id="missions" name="missions" value={f.missions} onChange={set('missions')} placeholder="Ex. Appui à la stratégie, gestion des réseaux..." />
+            </Field>
+          </div>
+        )}
+
+        {isAcad && (
+          <div className="grid g2" style={{ background: 'var(--color-bg-subtle)', padding: 16, borderRadius: 8, marginBottom: 16 }}>
+            <Field label="Établissement scolaire" htmlFor="academicInstitution">
+              <input id="academicInstitution" name="academicInstitution" value={f.academicInstitution} onChange={set('academicInstitution')} placeholder="Ex. Université de Douala (FSEGA)" />
+            </Field>
+            <Field label="Filière / Mention" htmlFor="academicMajor">
+              <input id="academicMajor" name="academicMajor" value={f.academicMajor} onChange={set('academicMajor')} placeholder="Ex. MASTER 2 MARKETING" />
+            </Field>
+          </div>
+        )}
+
+        {isFormation && (
+          <div className="grid g2" style={{ background: 'var(--color-bg-subtle)', padding: 16, borderRadius: 8, marginBottom: 16 }}>
+            <Field label="Durée de la formation" htmlFor="duration">
+              <input id="duration" name="duration" value={f.duration} onChange={set('duration')} placeholder="Ex. 1 mois (30 heures)" />
+            </Field>
+            <Field label="Niveau requis" htmlFor="level">
+              <input id="level" name="level" value={f.level} onChange={set('level')} placeholder="Ex. Débutant à Intermédiaire" />
+            </Field>
+            <Field label="Compétences acquises" htmlFor="skills">
+              <input id="skills" name="skills" value={f.skills} onChange={set('skills')} placeholder="Ex. Comprendre la blockchain, créer un wallet..." />
+            </Field>
+            <Field label="Mention / Résultat" htmlFor="gradeOrMention">
+              <input id="gradeOrMention" name="gradeOrMention" value={f.gradeOrMention} onChange={set('gradeOrMention')} placeholder="Ex. Validé" />
+            </Field>
+          </div>
+        )}
 
         <div className="grid g3">
           <Field label="Date de début" htmlFor="startDate">
-            <input
-              id="startDate"
-              name="startDate"
-              type="date"
-              value={f.startDate}
-              onChange={set('startDate')}
-            />
+            <input id="startDate" name="startDate" type="date" value={f.startDate} onChange={set('startDate')} />
           </Field>
           <Field label="Date de fin" error={fieldErr(err, 'endDate')} htmlFor="endDate">
-            <input
-              id="endDate"
-              name="endDate"
-              type="date"
-              value={f.endDate}
-              onChange={set('endDate')}
-            />
+            <input id="endDate" name="endDate" type="date" value={f.endDate} onChange={set('endDate')} />
           </Field>
-          <Field label="Date d’émission" htmlFor="issueDate">
-            <input
-              id="issueDate"
-              name="issueDate"
-              type="date"
-              value={f.issueDate}
-              onChange={set('issueDate')}
-              required
-            />
+          <Field label={<>Date d’émission {reqMark}</>} htmlFor="issueDate">
+            <input id="issueDate" name="issueDate" type="date" value={f.issueDate} onChange={set('issueDate')} required />
           </Field>
         </div>
 
+        <h3 style={{ marginTop: 8 }}>{fr ? 'Document du certificat' : 'Certificate document'}</h3>
+        <div className="source-choice" role="group" aria-label={fr ? 'Source du document' : 'Document source'}>
+          <button type="button" className="source-opt" aria-pressed={source === 'TEMPLATE'} onClick={() => setSource('TEMPLATE')}>
+            <span className="cell-ico"><Icon name="award" size={20} /></span>
+            <span>
+              <strong>{fr ? 'Modèle SangoCertChain' : 'SangoCertChain template'}</strong>
+              <span className="d">{fr ? 'Généré automatiquement avec votre identité visuelle.' : 'Generated automatically with your branding.'}</span>
+            </span>
+          </button>
+          <button type="button" className="source-opt" aria-pressed={source === 'CUSTOM'} onClick={() => setSource('CUSTOM')}>
+            <span className="cell-ico"><Icon name="upload" size={20} /></span>
+            <span>
+              <strong>{fr ? 'Mon propre document' : 'My own document'}</strong>
+              <span className="d">{fr ? 'Importez votre PDF/Image et placez le QR code.' : 'Upload your PDF/Image and place the QR code.'}</span>
+            </span>
+          </button>
+        </div>
+
+        {source === 'CUSTOM' && (
+          <div style={{ marginBottom: 16 }}>
+            {docErr && <div className="alert error" role="alert">{docErr}</div>}
+            {!docFile ? (
+              <label className="drop" style={{ cursor: 'pointer' }}>
+                <span className="drop-ico"><Icon name="upload" size={28} /></span>
+                <p><strong>{fr ? 'Glissez votre document ici' : 'Drag your document here'}</strong></p>
+                <p className="muted small">{fr ? 'PDF, PNG ou JPG, 10 Mo max' : 'PDF, PNG or JPG, 10 MB max'}</p>
+                <input type="file" hidden accept="application/pdf,image/png,image/jpeg" onChange={(e) => pickFile(e.target.files?.[0])} />
+              </label>
+            ) : (
+              <>
+                <div className="file-pill">
+                  <span className="cell-ico"><Icon name="file" size={18} /></span>
+                  <div className="meta">
+                    <strong>{docFile.name}</strong>
+                    <span className="muted small">{(docFile.size / 1024).toFixed(0)} Ko</span>
+                  </div>
+                  <button type="button" className="btn secondary sm" onClick={() => { setDocFile(null); setPlacement({ ...placement, page: 1 }); }}>
+                    {fr ? 'Changer' : 'Change'}
+                  </button>
+                </div>
+                <QrPlacer file={docFile} value={placement} onChange={setPlacement} />
+              </>
+            )}
+          </div>
+        )}
+
+        {source === 'TEMPLATE' && (
         <div className="grid g3">
-          <Field label="Signataire" htmlFor="signatoryName">
-            <input
-              id="signatoryName"
-              name="signatoryName"
-              value={f.signatoryName}
-              onChange={set('signatoryName')}
-              required
-            />
+          <Field label={<>Signataire {reqMark}</>} htmlFor="signatoryName">
+            <input id="signatoryName" name="signatoryName" value={f.signatoryName} onChange={set('signatoryName')} required />
           </Field>
-          <Field label="Fonction du signataire" htmlFor="signatoryTitle">
-            <input
-              id="signatoryTitle"
-              name="signatoryTitle"
-              value={f.signatoryTitle}
-              onChange={set('signatoryTitle')}
-              required
-            />
-          </Field>
-          <Field label="Mention (facultatif)" htmlFor="gradeOrMention">
-            <input
-              id="gradeOrMention"
-              name="gradeOrMention"
-              value={f.gradeOrMention}
-              onChange={set('gradeOrMention')}
-            />
+          <Field label={<>Fonction {reqMark}</>} htmlFor="signatoryTitle">
+            <input id="signatoryTitle" name="signatoryTitle" value={f.signatoryTitle} onChange={set('signatoryTitle')} required />
           </Field>
         </div>
+        )}
+
+        {/* ✅ NOUVEAU : Option d'affichage du cachet */}
+        <label className="check" style={{ marginTop: 16, marginBottom: 16 }}>
+          <input
+            type="checkbox"
+            checked={f.showStamp}
+            onChange={(e) => setF({ ...f, showStamp: e.target.checked })}
+          />
+          <span>
+            <strong>{fr ? 'Apposer le cachet de l’entreprise' : 'Affix the company stamp'}</strong>
+            <br />
+            <span className="muted small">
+              {fr ? 'Décochez cette case si vous ne souhaitez pas afficher le cachet sur le PDF.' : 'Uncheck this box if you do not want to display the stamp on the PDF.'}
+            </span>
+          </span>
+        </label>
 
         <Alert kind="info">
-          L’émission consomme <strong>1 crédit</strong> et est <strong>définitive</strong> :
-          le contenu ne pourra plus être modifié (seulement révoqué ou remplacé).
+          L’émission consomme <strong>1 crédit</strong> et est <strong>définitive</strong>.
+          {f.beneficiaryId && bens.data?.items.find(b => b.id === f.beneficiaryId)?.email && (
+            <span style={{ display: 'block', marginTop: 8 }}>
+              <Icon name="mail" size={14} style={{ display: 'inline', verticalAlign: 'middle', marginRight: 4 }} />
+              Un e-mail sera envoyé à <b>{bens.data?.items.find(b => b.id === f.beneficiaryId)?.email}</b> avec la référence du certificat.
+            </span>
+          )}
         </Alert>
 
-        <div className="row">
-          <button type="submit" className="btn secondary" disabled={busy}>
-            Enregistrer le brouillon
-          </button>
-          <button type="button" className="btn secondary" disabled={busy} onClick={run('preview')}>
-            Aperçu PDF
-          </button>
+        <div className="row between" style={{ marginTop: 8 }}>
+          <div className="row">
+            <button type="submit" className="btn secondary" disabled={busy}>Enregistrer le brouillon</button>
+            <button type="button" className="btn secondary" disabled={busy} onClick={run('preview')}>Aperçu PDF</button>
+          </div>
           {canIssue && (
             <button type="button" className="btn" disabled={busy} onClick={run('issue')}>
-              {active?.requireApproval && !can('certificate.approve')
-                ? 'Soumettre pour approbation'
-                : 'Émettre le certificat'}
+              {active?.requireApproval && !can('certificate.approve') ? 'Soumettre' : 'Émettre'}
+              <Icon name="arrowRight" size={17} />
             </button>
           )}
         </div>
@@ -461,6 +654,13 @@ interface CertDetail {
   end_date?: string | null;
   description?: string | null;
   grade_or_mention?: string | null;
+  duration?: string | null;
+  level?: string | null;
+  skills?: string | null;
+  domain?: string | null;
+  missions?: string | null;
+  academic_institution?: string | null;
+  academic_major?: string | null;
   signatory_name: string;
   signatory_title: string;
   beneficiary_email?: string | null;
@@ -499,17 +699,10 @@ export function CertificateDetail() {
   const [busy, setBusy] = useState(false);
   const { show } = useToast();
 
-  // Polling tant que l'émission ou l'ancrage n'est pas terminé.
-  //   ISSUING                          → le worker finalise le PDF/hash
-  //   ISSUED + PENDING/SUBMITTED       → le worker soumet/confirme la tx
-  // On arrête dès que CONFIRMED ou FAILED, ou si le business_status quitte ISSUED.
   useEffect(() => {
     if (!c) return;
-    const pendingAnchor =
-      c.anchor_status === 'PENDING' || c.anchor_status === 'SUBMITTED';
-    const shouldPoll =
-      c.business_status === 'ISSUING' ||
-      (c.business_status === 'ISSUED' && pendingAnchor);
+    const pendingAnchor = c.anchor_status === 'PENDING' || c.anchor_status === 'SUBMITTED';
+    const shouldPoll = c.business_status === 'ISSUING' || (c.business_status === 'ISSUED' && pendingAnchor);
     if (!shouldPoll) return;
     const t = setInterval(reload, 5000);
     return () => clearInterval(t);
@@ -537,10 +730,7 @@ export function CertificateDetail() {
 
   return (
     <>
-      <PageHead
-        title={c.title}
-        sub={`${c.first_name} ${c.last_name} · ${c.type_name}`}
-      >
+      <PageHead title={c.title} sub={`${c.first_name} ${c.last_name} · ${c.type_name}`}>
         <Badge s={c.business_status} />
       </PageHead>
       <ErrorBox e={err} />
@@ -548,28 +738,19 @@ export function CertificateDetail() {
       {c.anchor_status && c.anchor_status !== 'CONFIRMED' && c.business_status === 'ISSUED' && (
         <Alert kind={c.anchor_status === 'FAILED' ? 'error' : 'info'}>
           {c.anchor_status === 'FAILED'
-            ? 'L’ancrage blockchain a échoué : l’équipe SANGOTECH a été alertée. Le certificat reste émis et visible « en attente » côté public.'
-            : 'La preuve blockchain est en cours de confirmation. Le certificat est déjà émis ; il apparaîtra « authentique » dès la confirmation.'}
+            ? 'L’ancrage blockchain a échoué. Le certificat reste émis et visible « en attente ».'
+            : 'La preuve blockchain est en cours de confirmation.'}
         </Alert>
       )}
 
       <div className="row" style={{ marginBottom: 16 }}>
         {c.business_status === 'DRAFT' && (
           <>
-            <button
-              type="button"
-              className="btn secondary"
-              onClick={() => openBlob(`/certificates/${id}/preview`)}
-            >
+            <button type="button" className="btn secondary" onClick={() => openBlob(`/certificates/${id}/preview`)}>
               Aperçu PDF
             </button>
             {(can('certificate.issue') || can('certificate.approve')) && (
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => act(() => post(`/certificates/${id}/issue`), 'Traitement effectué.')}
-              >
+              <button type="button" className="btn" disabled={busy} onClick={() => act(() => post(`/certificates/${id}/issue`), 'Traitement effectué.')}>
                 Émettre
               </button>
             )}
@@ -578,12 +759,7 @@ export function CertificateDetail() {
 
         {c.business_status === 'PENDING_APPROVAL' && can('certificate.approve') && (
           <>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => act(() => post(`/certificates/${id}/issue`), 'Certificat émis.')}
-            >
+            <button type="button" className="btn" disabled={busy} onClick={() => act(() => post(`/certificates/${id}/issue`), 'Certificat émis.')}>
               Approuver et émettre
             </button>
             <button type="button" className="btn danger" onClick={() => setModal('reject')}>
@@ -593,11 +769,7 @@ export function CertificateDetail() {
         )}
 
         {c.sha256_hash && (
-          <button
-            type="button"
-            className="btn secondary"
-            onClick={() => download(`/certificates/${id}/document`, `${c.public_id}.pdf`)}
-          >
+          <button type="button" className="btn secondary" onClick={() => download(`/certificates/${id}/document`, `${c.public_id}.pdf`)}>
             Télécharger le PDF
           </button>
         )}
@@ -635,14 +807,56 @@ export function CertificateDetail() {
                 <dd>{fmtDate(c.start_date)} → {fmtDate(c.end_date)}</dd>
               </>
             )}
-            <dt>Signataire</dt>
-            <dd>{c.signatory_name}, {c.signatory_title}</dd>
+            {c.domain && (
+              <>
+                <dt>Domaine</dt>
+                <dd>{c.domain}</dd>
+              </>
+            )}
+            {c.missions && (
+              <>
+                <dt>Missions</dt>
+                <dd>{c.missions}</dd>
+              </>
+            )}
+            {c.academic_institution && (
+              <>
+                <dt>Établissement</dt>
+                <dd>{c.academic_institution}</dd>
+              </>
+            )}
+            {c.academic_major && (
+              <>
+                <dt>Filière</dt>
+                <dd>{c.academic_major}</dd>
+              </>
+            )}
+            {c.duration && (
+              <>
+                <dt>Durée</dt>
+                <dd>{c.duration}</dd>
+              </>
+            )}
+            {c.level && (
+              <>
+                <dt>Niveau</dt>
+                <dd>{c.level}</dd>
+              </>
+            )}
+            {c.skills && (
+              <>
+                <dt>Compétences acquises</dt>
+                <dd>{c.skills}</dd>
+              </>
+            )}
             {c.grade_or_mention && (
               <>
-                <dt>Mention</dt>
+                <dt>Mention / Résultat</dt>
                 <dd>{c.grade_or_mention}</dd>
               </>
             )}
+            <dt>Signataire</dt>
+            <dd>{c.signatory_name}, {c.signatory_title}</dd>
             {c.description && (
               <>
                 <dt>Description</dt>
@@ -807,8 +1021,7 @@ function ReasonModal({
         <ErrorBox e={err} />
         {kind === 'revoke' && (
           <Alert kind="warning">
-            La révocation est <strong>irréversible</strong> et visible immédiatement
-            par toute personne qui vérifie ce certificat.
+            La révocation est <strong>irréversible</strong> et visible immédiatement.
           </Alert>
         )}
         {kind === 'replace' && (
@@ -817,43 +1030,19 @@ function ReasonModal({
               Un nouveau certificat sera émis (1 crédit). L’ancien sera marqué « remplacé ».
             </Alert>
             <Field label="Intitulé" htmlFor="replace-title">
-              <input
-                id="replace-title"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
+              <input id="replace-title" value={title} onChange={(e) => setTitle(e.target.value)} />
             </Field>
             <Field label="Nouvelle date de fin (facultatif)" htmlFor="replace-end">
-              <input
-                id="replace-end"
-                type="date"
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-              />
+              <input id="replace-end" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
             </Field>
           </>
         )}
-        <Field
-          label="Motif"
-          hint="5 caractères minimum. Conservé dans l’historique."
-          htmlFor="reason"
-        >
-          <textarea
-            id="reason"
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            required
-            minLength={5}
-            autoFocus
-          />
+        <Field label="Motif" hint="5 caractères minimum. Conservé dans l’historique." htmlFor="reason">
+          <textarea id="reason" value={reason} onChange={(e) => setReason(e.target.value)} required minLength={5} autoFocus />
         </Field>
         <div className="row" style={{ justifyContent: 'flex-end' }}>
           <button type="button" className="btn secondary" onClick={onClose}>Annuler</button>
-          <button
-            type="submit"
-            className={`btn ${kind === 'replace' ? '' : 'danger'}`}
-            disabled={busy || reason.trim().length < 5}
-          >
+          <button type="submit" className={`btn ${kind === 'replace' ? '' : 'danger'}`} disabled={busy || reason.trim().length < 5}>
             Confirmer
           </button>
         </div>
@@ -862,65 +1051,4 @@ function ReasonModal({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Modale de création de bénéficiaire (exportée, réutilisée par Beneficiaries)
-// ---------------------------------------------------------------------------
-export function BeneficiaryModal({
-  onClose,
-  onSaved,
-}: {
-  onClose: () => void;
-  onSaved: (id: string) => void;
-}) {
-  const [f, setF] = useState({
-    firstName: '',
-    lastName: '',
-    email: '',
-    phone: '',
-    externalReference: '',
-  });
-  const [err, setErr] = useState<unknown>(null);
-  useFocusFirstError(err);
-
-  const set = (k: keyof typeof f) => (e: any) => setF({ ...f, [k]: e.target.value });
-
-  return (
-    <Modal title="Nouveau bénéficiaire" onClose={onClose}>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            onSaved((await post('/beneficiaries', f)).id);
-          } catch (x) {
-            setErr(x);
-          }
-        }}
-      >
-        <ErrorBox e={err} />
-        <div className="grid g2">
-          <Field label="Prénom" htmlFor="ben-first">
-            <input id="ben-first" name="firstName" value={f.firstName} onChange={set('firstName')} required autoFocus />
-          </Field>
-          <Field label="Nom" htmlFor="ben-last">
-            <input id="ben-last" name="lastName" value={f.lastName} onChange={set('lastName')} required />
-          </Field>
-        </div>
-        <Field label="E-mail" error={fieldErr(err, 'email')} htmlFor="ben-email">
-          <input id="ben-email" name="email" type="email" value={f.email} onChange={set('email')} />
-        </Field>
-        <div className="grid g2">
-          <Field label="Téléphone" htmlFor="ben-phone">
-            <input id="ben-phone" name="phone" value={f.phone} onChange={set('phone')} />
-          </Field>
-          <Field label="Référence interne" htmlFor="ben-ref">
-            <input id="ben-ref" name="externalReference" value={f.externalReference} onChange={set('externalReference')} />
-          </Field>
-        </div>
-        <div className="row" style={{ justifyContent: 'flex-end' }}>
-          <button type="button" className="btn secondary" onClick={onClose}>Annuler</button>
-          <button type="submit" className="btn">Enregistrer</button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
+export { BeneficiaryModal } from './beneficiary-modal';

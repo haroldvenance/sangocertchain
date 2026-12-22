@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { get, patch, post } from '../api';
-import { ErrorBox, Loading, PageHead, ROLES, fmtDate, fmtDateTime } from '../ui';
+import { Avatar, ErrorBox, Icon, Loading, PageHead, ROLES, StatCard, fmtDate, fmtDateTime } from '../ui';
+import { Badge } from '../ui';
 import { useAsync, useToast } from '../ui/hooks';
 
 interface Member {
@@ -34,15 +35,26 @@ export function Members() {
   const [role, setRole] = useState('ISSUER');
   const [err, setErr] = useState<unknown>(null);
   const { show } = useToast();
+  const byRole = (r: string) => data?.members.filter((m) => m.role_code === r).length ?? 0;
 
   return (
     <>
-      <PageHead title="Équipe" sub="Gérez les accès de votre organisme." />
+      <PageHead title="Équipe" sub="Gérez les membres, leurs rôles et leurs accès à la plateforme." />
       <ErrorBox e={error ?? err} />
+
+      {data && (
+        <div className="stats">
+          <StatCard icon="users" tone="green" value={data.members.length} label="Membres" />
+          <StatCard icon="shieldCheck" tone="violet" value={byRole('ORG_ADMIN')} label={ROLES.ORG_ADMIN} />
+          <StatCard icon="pencil" tone="blue" value={byRole('ISSUER')} label={`${ROLES.ISSUER}s`} />
+          <StatCard icon="award" tone="amber" value={byRole('APPROVER')} label={`${ROLES.APPROVER}s`} />
+        </div>
+      )}
 
       <form
         className="card row"
         style={{ marginBottom: 18, alignItems: 'flex-end' }}
+        aria-label="Inviter un membre"
         onSubmit={async (e) => {
           e.preventDefault();
           setErr(null);
@@ -80,7 +92,10 @@ export function Members() {
             ))}
           </select>
         </div>
-        <button type="submit" className="btn">Inviter</button>
+        <button type="submit" className="btn">
+          <Icon name="userPlus" size={18} />
+          Inviter
+        </button>
       </form>
 
       {loading && !data ? (
@@ -96,18 +111,24 @@ export function Members() {
                   <th scope="col">MFA</th>
                   <th scope="col">Dernière connexion</th>
                   <th scope="col">Statut</th>
+                  <th scope="col"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
                 {data.members.map((m) => (
                   <tr key={m.id}>
                     <td>
-                      {m.first_name} {m.last_name}
-                      <div className="muted small">{m.email}</div>
+                      <div className="cell-user">
+                        <Avatar name={`${m.first_name} ${m.last_name}`} size={38} />
+                        <div>
+                          <strong>{m.first_name} {m.last_name}</strong>
+                          <div className="muted small">{m.email}</div>
+                        </div>
+                      </div>
                     </td>
                     <td>
                       <select
-                        style={{ minHeight: 32 }}
+                        className={`role-select role-${m.role_code}`}
                         value={m.role_code}
                         aria-label={`Rôle de ${m.first_name} ${m.last_name}`}
                         onChange={async (e) => {
@@ -124,8 +145,9 @@ export function Members() {
                         ))}
                       </select>
                     </td>
-                    <td>{m.mfa_enabled ? '✓' : '—'}</td>
+                    <td>{m.mfa_enabled ? <span className="qty-pos" title="MFA activée"><Icon name="check" size={18} strokeWidth={3} /></span> : <span className="muted">—</span>}</td>
                     <td>{fmtDateTime(m.last_login_at)}</td>
+                    <td><Badge s={m.status} /></td>
                     <td>
                       <button
                         type="button"
@@ -152,7 +174,7 @@ export function Members() {
 
           {data.invitations.length > 0 && (
             <>
-              <h3 style={{ marginTop: 20 }}>Invitations en attente</h3>
+              <h3 style={{ marginTop: 24 }}>Invitations en attente</h3>
               <div className="table-wrap">
                 <table aria-label="Invitations en attente">
                   <tbody>

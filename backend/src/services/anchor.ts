@@ -54,8 +54,40 @@ export async function anchorCheck(p: { certificateId: string; orgId: string }): 
     await sys((c) => c.query(`UPDATE blockchain_anchors SET block_number=$2, confirmation_count=$3 WHERE certificate_id=$1`, [p.certificateId, st.block, st.confirmations]));
     if (st.confirmations < config.chain.confirmations) return { again: 15 };
     await sys(async (c) => {
-      await c.query(`UPDATE blockchain_anchors SET anchor_status='CONFIRMED', confirmed_at=now(), last_error_code=NULL WHERE certificate_id=$1`, [p.certificateId]);
-      await c.query(`INSERT INTO certificate_events(organization_id, certificate_id, event_type, metadata) VALUES ($1,$2,'ANCHOR_CONFIRMED',$3)`, [p.orgId, p.certificateId, JSON.stringify({ block: st.block })]);
+      // La transition conditionnelle protège l'événement et l'e-mail contre les
+      // confirmations traitées deux fois par des workers concurrents.
+      const transition = await c.query(
+        `UPDATE blockchain_anchors
+            SET anchor_status='CONFIRMED', confirmed_at=now(), last_error_code=NULL
+          WHERE certificate_id=$1 AND anchor_status='SUBMITTED'
+          RETURNING organization_id`,
+        [p.certificateId],
+      );
+      if (!transition.rowCount) return;
+
+      const orgId = transition.rows[0].organization_id as string;
+      await c.query(
+        `INSERT INTO certificate_events(organization_id, certificate_id, event_type, metadata)
+         VALUES ($1,$2,'ANCHOR_CONFIRMED',$3)`,
+        [orgId, p.certificateId, JSON.stringify({ block: st.block, confirmations: st.confirmations })],
+      );
+
+      const cert = (await c.query(
+        `SELECT c.public_id, c.title, b.email, COALESCE(o.trade_name, o.legal_name) AS organization_name
+           FROM certificates c
+           JOIN beneficiaries b ON b.id=c.beneficiary_id
+           JOIN organizations o ON o.id=c.organization_id
+          WHERE c.id=$1 AND c.business_status='ISSUED'`,
+        [p.certificateId],
+      )).rows[0];
+      if (cert?.email) {
+        await enqueue(c, 'NOTIFY_EMAIL', {
+          orgId,
+          to: cert.email,
+          template: 'certificate_anchored',
+          data: { publicId: cert.public_id, title: cert.title, org: cert.organization_name },
+        }, { dedupeKey: `notify:anchored:${p.certificateId}` });
+      }
     });
   }
 }

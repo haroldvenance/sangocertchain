@@ -3,7 +3,7 @@ import { useNavigate, useParams, Link } from 'react-router-dom';
 import { get, openBlob, post } from '../../api';
 import { useAsync, useFocusFirstError, useToast } from '../../ui/hooks';
 import {
-  Alert, Badge, Empty, ErrorBox, Field, Loading, Modal, PageHead, fmtDate,
+  Alert, Badge, Empty, ErrorBox, Field, Icon, Loading, Modal, PageHead, StatCard, fmtDate,
 } from '../../ui';
 import { AdminGuard } from './guard';
 
@@ -42,20 +42,37 @@ export function AdminOrgs() {
     [status, q],
   );
 
+  // Compteurs globaux (indépendants des filtres), via la vue d'ensemble admin.
+  const ov = useAsync<{ organizations: { status: string; n: number }[] }>(
+    (sig) => get('/admin/overview', sig),
+    [],
+  );
+  const oc = (st: string) => ov.data?.organizations.find((r) => r.status === st)?.n ?? 0;
+
   return (
     <AdminGuard>
-      <PageHead title="Organismes" />
+      <PageHead title="Organismes" sub="Gestion des établissements, centres de formation et entreprises." />
 
-      <div className="row" style={{ marginBottom: 14 }}>
-        <input
-          style={{ maxWidth: 320 }}
-          placeholder="Rechercher…"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          aria-label="Rechercher un organisme"
-        />
+      {ov.data && (
+        <div className="stats">
+          <StatCard icon="landmark" tone="violet" value={ov.data.organizations.reduce((a, r) => a + r.n, 0)} label="Total" />
+          <StatCard icon="checkCircle" tone="green" value={oc('VALIDATED')} label="Validés" />
+          <StatCard icon="clock" tone="amber" value={oc('IN_REVIEW')} label="En attente" />
+          <StatCard icon="xCircle" tone="red" value={oc('SUSPENDED')} label="Suspendus" />
+        </div>
+      )}
+
+      <div className="toolbar">
+        <div className="search">
+          <Icon name="search" size={18} />
+          <input
+            placeholder="Rechercher un organisme (nom, email…)"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            aria-label="Rechercher un organisme"
+          />
+        </div>
         <select
-          style={{ maxWidth: 220 }}
           value={status}
           onChange={(e) => setStatus(e.target.value)}
           aria-label="Filtrer par statut"
@@ -115,8 +132,13 @@ export function AdminOrgs() {
                   onClick={() => nav(`/app/admin/organismes/${o.id}`)}
                 >
                   <td>
-                    {o.legal_name}
-                    <div className="muted small">{o.email}</div>
+                    <div className="cell-user">
+                      <span className="cell-ico"><Icon name="landmark" size={17} /></span>
+                      <div>
+                        <strong>{o.legal_name}</strong>
+                        <div className="muted small">{o.email}</div>
+                      </div>
+                    </div>
                   </td>
                   <td>{o.organization_type}</td>
                   <td>{o.city ?? '—'}</td>

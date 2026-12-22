@@ -9,13 +9,13 @@ import { config } from '../config.js';
 import { actorOf, can, orgOf, requirePerm } from '../auth.js';
 import { getObject } from '../storage.js';
 import { parse } from './auth.js';
+import { randomUUID } from 'node:crypto';
+import { checkPlacement, normalizeSource, placementSchema } from '../customdoc.js';
+import { deleteObject, putObject } from '../storage.js';
 import { approveBatch, confirmBatch, CSV_TEMPLATE, uploadBatch } from '../services/batches.js';
-import { createDraft, issueCertificate, previewPdf, rejectCertificate, replaceCertificate, revokeCertificate, submitForApproval, requireValidatedOrg, quotaOk } from '../services/issue.js';
+import { buildBatchReport, buildImportTemplate, XLSX_MIME } from '../services/spreadsheet.js';
+import { certificateTypeTemplatePdf, createDraft, issueCertificate, previewPdf, rejectCertificate, replaceCertificate, revokeCertificate, submitForApproval, requireValidatedOrg, quotaOk } from '../services/issue.js';
 
-/**
- * Round-trip ISO strict : rejette 2026-02-30, 2026-02-29 (2026 non bissextile),
- * 2026-13-01, etc. `Date.parse` seul les normalise silencieusement.
- */
 export const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format AAAA-MM-JJ attendu').refine((s) => {
   const d = new Date(s + 'T00:00:00Z');
   if (Number.isNaN(d.getTime())) return false;
@@ -24,11 +24,42 @@ export const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format AAAA-M
 const date = dateSchema;
 
 const nz = (s: z.ZodTypeAny) => z.union([s, z.literal('').transform(() => undefined)]).optional();
-const draftSchema = z.object({
+const draftBase = z.object({
   beneficiaryId: z.string().uuid(), certificateTypeId: z.string().uuid(), title: z.string().trim().min(3).max(300), description: nz(z.string().max(2000)),
   issueDate: date, startDate: nz(date), endDate: nz(date), gradeOrMention: nz(z.string().max(120)),
   signatoryName: z.string().trim().min(2).max(160), signatoryTitle: z.string().trim().min(2).max(160), internalReference: nz(z.string().max(120)),
-}).refine((d) => !d.startDate || !d.endDate || d.endDate >= d.startDate, { message: 'La date de fin précède la date de début', path: ['endDate'] });
+  domain: nz(z.string().max(200)),
+  missions: nz(z.string().max(2000)),
+  academicInstitution: nz(z.string().max(300)),
+  academicMajor: nz(z.string().max(200)),
+  duration: nz(z.string().max(100)),
+  level: nz(z.string().max(100)),
+  skills: nz(z.string().max(2000)),
+  showStamp: z.boolean().optional(),
+});
+const datesOk = { fn: (d: { startDate?: string | null; endDate?: string | null }) => !d.startDate || !d.endDate || d.endDate >= d.startDate, msg: { message: 'La date de fin précède la date de début', path: ['endDate'] } };
+const draftSchema = draftBase.refine(datesOk.fn, datesOk.msg);
+const customBase = draftBase.extend({
+  signatoryName: z.string().trim().max(160).optional().or(z.literal('').transform(() => undefined)),
+  signatoryTitle: z.string().trim().max(160).optional().or(z.literal('').transform(() => undefined)),
+  documentSource: z.literal('CUSTOM'),
+});
+const customDraftSchema = customBase.refine(datesOk.fn, datesOk.msg);
+
+async function readCustomMultipart(req: any): Promise<{ fields: Record<string, string>; file: Buffer | undefined }> {
+  const fields: Record<string, string> = {};
+  let file: Buffer | undefined;
+  for await (const part of req.parts({ limits: { fileSize: config.limits.customDocMaxBytes, files: 1, fields: 5, parts: 8 } })) {
+    if (part.type === 'file') {
+      const buf = await part.toBuffer();
+      if (part.fieldname === 'document') file = buf;
+    } else fields[part.fieldname] = String(part.value ?? '');
+  }
+  return { fields, file };
+}
+const jsonField = (raw: string | undefined, name: string) => {
+  try { return JSON.parse(raw ?? ''); } catch { throw E.validation([{ field: name, message: 'JSON invalide.' }]); }
+};
 
 const idParam = (req: any) => (req.params as { id: string }).id;
 
@@ -48,7 +79,32 @@ export async function certRoutes(app: FastifyInstance) {
   });
 
   app.post('/certificates', { preHandler: requirePerm('certificate.create') }, async (req, reply) => {
-    const id = await createDraft(orgOf(req), actorOf(req), parse(draftSchema, req.body));
+    const orgId = orgOf(req);
+    if (req.isMultipart()) {
+      const { fields, file } = await readCustomMultipart(req);
+      if (!file) throw E.validation([{ field: 'document', message: 'Document requis.' }]);
+      const d = parse(customDraftSchema, jsonField(fields.payload, 'payload'));
+      const placement = parse(placementSchema, jsonField(fields.qrPlacement, 'qrPlacement'));
+      const src = await normalizeSource(file);
+      checkPlacement(placement, src.pages);
+      const docId = randomUUID();
+      const key = `${orgId}/certificates/${docId}/source.pdf`;
+      await putObject(key, src.pdf, 'application/pdf');
+      const { documentSource: _ds, ...rest } = d;
+      let id: string;
+      try {
+        id = await createDraft(orgId, actorOf(req), { ...rest, signatoryName: rest.signatoryName ?? '', signatoryTitle: rest.signatoryTitle ?? '' }, {
+          custom: { id: docId, key, name: 'document-source.pdf', mime: src.mime, placement } });
+      } catch (error) {
+        await deleteObject(key).catch(() => undefined);
+        throw error;
+      }
+      return reply.code(201).send({ id });
+    }
+    const body = req.body as any;
+    if (body?.documentSource === 'CUSTOM') throw E.validation([{ field: 'document', message: 'Un document propre doit être envoyé en multipart (document + qrPlacement).' }]);
+    const { documentSource: _d, ...clean } = (body ?? {}) as Record<string, unknown>;
+    const id = await createDraft(orgId, actorOf(req), parse(draftSchema, clean));
     return reply.code(201).send({ id });
   });
 
@@ -64,17 +120,22 @@ export async function certRoutes(app: FastifyInstance) {
          WHERE c.id=$1 AND c.organization_id=$2`, [id, orgId])).rows[0];
       if (!r) throw E.certNotFound();
       const events = (await c.query(`SELECT e.event_type, e.previous_status, e.new_status, e.reason, e.created_at, u.email AS actor FROM certificate_events e LEFT JOIN users u ON u.id=e.actor_user_id WHERE e.certificate_id=$1 ORDER BY e.id`, [id])).rows;
-      return { ...r, explorerUrl: r.transaction_hash && config.chain.explorerTxUrl ? config.chain.explorerTxUrl + r.transaction_hash : null, events };
+      const { source_document_key: _k, ...pub } = r;
+      return { ...pub, explorerUrl: r.transaction_hash && config.chain.explorerTxUrl ? config.chain.explorerTxUrl + r.transaction_hash : null, events };
     });
   });
 
   app.patch('/certificates/:id', { preHandler: requirePerm('certificate.create') }, async (req) => {
-    const b = parse(draftSchema, req.body); const orgId = orgOf(req); const id = idParam(req);
+    const orgId = orgOf(req); const id = idParam(req);
+    const { documentSource: _d, ...raw } = (req.body ?? {}) as Record<string, unknown>;
     await tx({ orgId }, async (c) => {
-      const r = await c.query(`UPDATE certificates SET beneficiary_id=$3, certificate_type_id=$4, title=$5, description=$6, issue_date=$7, start_date=$8, end_date=$9, grade_or_mention=$10,
-        signatory_name=$11, signatory_title=$12, internal_reference=$13, updated_at=now() WHERE id=$1 AND organization_id=$2 AND business_status='DRAFT' RETURNING id`,
-        [id, orgId, b.beneficiaryId, b.certificateTypeId, b.title, b.description ?? null, b.issueDate, b.startDate ?? null, b.endDate ?? null, b.gradeOrMention ?? null, b.signatoryName, b.signatoryTitle, b.internalReference ?? null]);
-      if (!r.rowCount) throw E.invalidState('Seul un brouillon est modifiable.');
+      const cur = (await c.query(`SELECT document_source FROM certificates WHERE id=$1 AND organization_id=$2 AND business_status='DRAFT' FOR UPDATE`, [id, orgId])).rows[0];
+      if (!cur) throw E.invalidState('Seul un brouillon est modifiable.');
+      const b = cur.document_source === 'CUSTOM' ? parse(customDraftSchema, { ...raw, documentSource: 'CUSTOM' }) : parse(draftSchema, raw) as any;
+      await c.query(`UPDATE certificates SET beneficiary_id=$3, certificate_type_id=$4, title=$5, description=$6, issue_date=$7, start_date=$8, end_date=$9, grade_or_mention=$10,
+        signatory_name=$11, signatory_title=$12, internal_reference=$13, domain=$14, missions=$15, academic_institution=$16, academic_major=$17, duration=$18, level=$19, skills=$20, show_stamp=$21, updated_at=now() WHERE id=$1 AND organization_id=$2`,
+        [id, orgId, b.beneficiaryId, b.certificateTypeId, b.title, b.description ?? null, b.issueDate, b.startDate ?? null, b.endDate ?? null, b.gradeOrMention ?? null, 
+         b.signatoryName ?? '', b.signatoryTitle ?? '', b.internalReference ?? null, b.domain ?? null, b.missions ?? null, b.academicInstitution ?? null, b.academicMajor ?? null, b.duration ?? null, b.level ?? null, b.skills ?? null, b.showStamp ?? true]);
       await audit(c, { actor: req.auth!.userId, orgId, action: 'certificate.update', resourceType: 'certificate', resourceId: id, ip: req.ip });
     });
     return { ok: true };
@@ -91,7 +152,8 @@ export async function certRoutes(app: FastifyInstance) {
 
   app.get('/certificates/:id/preview', { preHandler: requirePerm('certificate.read') }, async (req, reply) => {
     const pdf = await previewPdf(orgOf(req), idParam(req));
-    return reply.header('content-type', 'application/pdf').header('content-disposition', 'inline; filename="apercu.pdf"').send(pdf);
+    return reply.header('cache-control', 'private, no-store').header('x-content-type-options', 'nosniff')
+      .header('content-type', 'application/pdf').header('content-disposition', 'inline; filename="apercu.pdf"').send(pdf);
   });
 
   app.post('/certificates/:id/submit', { preHandler: requirePerm('certificate.create') }, async (req) => {
@@ -138,15 +200,31 @@ export async function certRoutes(app: FastifyInstance) {
       return r;
     });
     if (!d) throw E.notFound('Document');
-    return reply.header('content-type', 'application/pdf').header('content-disposition', `attachment; filename="${d.file_name}"`).send(await getObject(d.storage_key));
+    const filename = String(d.file_name).replace(/["\\\r\n]/g, '_');
+    return reply.header('cache-control', 'private, no-store').header('x-content-type-options', 'nosniff')
+      .header('content-type', 'application/pdf').header('content-disposition', `attachment; filename="${filename}"`).send(await getObject(d.storage_key));
   });
 
   app.get('/batches/template.csv', { preHandler: requirePerm('csv.import') }, async (_req, reply) =>
     reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="modele-import.csv"').send('\uFEFF' + CSV_TEMPLATE));
+  app.get('/certificate-types/:id/template.pdf', { preHandler: requirePerm('certificate.create'), config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const pdf = await certificateTypeTemplatePdf(orgOf(req), idParam(req));
+    const type = String(idParam(req)).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 40);
+    return reply.header('content-type', 'application/pdf').header('content-disposition', `attachment; filename="gabarit-${type}.pdf"`).send(pdf);
+  });
+  app.get('/import-templates/beneficiaries.xlsx', { preHandler: requirePerm('csv.import') }, async (req, reply) => {
+    const orgId = orgOf(req);
+    const { types, orgName } = await tx({ orgId }, async (c) => ({
+      types: (await c.query(`SELECT code, name FROM certificate_types WHERE is_active AND (organization_id IS NULL OR organization_id=$1) ORDER BY organization_id NULLS FIRST, name`, [orgId])).rows as { code: string; name: string }[],
+      orgName: (await c.query(`SELECT COALESCE(trade_name, legal_name) AS n FROM organizations WHERE id=$1`, [orgId])).rows[0]?.n as string,
+    }));
+    return reply.header('content-type', XLSX_MIME).header('content-disposition', 'attachment; filename="gabarit-import-sangocertchain.xlsx"').send(await buildImportTemplate({ orgName, types }));
+  });
   app.post('/batches', { preHandler: requirePerm('csv.import') }, async (req, reply) => {
-    const f = await req.file({ limits: { fileSize: config.limits.csvMaxBytes } });
-    if (!f) throw E.validation(undefined, 'Fichier CSV requis.');
-    if (!/\.csv$/i.test(f.filename)) throw E.validation(undefined, 'Le fichier doit avoir l’extension .csv.');
+    const f = await req.file({ limits: { fileSize: config.limits.xlsxMaxBytes } });
+    if (!f) throw E.validation(undefined, 'Fichier requis (gabarit Excel .xlsx).');
+    if (/\.(xlsm|xlsb|xltx|xltm)$/i.test(f.filename)) throw E.validation(undefined, 'Les fichiers avec macros ou modèles ne sont pas acceptés : enregistrez au format Excel (.xlsx).');
+    if (!/\.(xlsx|xls|csv)$/i.test(f.filename)) throw E.validation(undefined, 'Le fichier doit être un classeur Excel (.xlsx).');
     const buf = await f.toBuffer(); if (f.file.truncated) throw E.validation(undefined, 'Fichier trop volumineux.');
     return reply.code(201).send(await uploadBatch(orgOf(req), actorOf(req), buf, f.filename));
   });
@@ -172,6 +250,17 @@ export async function certRoutes(app: FastifyInstance) {
     const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const csv = ['ligne,validation,traitement,identifiant_public,erreurs', ...rows.map((r) => [r.row_number, r.validation_status, r.processing_status, r.public_id ?? '', (r.error_details as any[]).map((e) => e.message).concat(r.processing_error ?? []).join(' | ')].map(esc).join(','))].join('\n');
     return reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="rapport-lot.csv"').send('\uFEFF' + csv);
+  });
+  app.get('/batches/:id/report.xlsx', { preHandler: requirePerm('csv.import', 'certificate.approve') }, async (req, reply) => {
+    const orgId = orgOf(req); const id = idParam(req);
+    const { rows, orgName } = await tx({ orgId }, async (c) => {
+      if (!(await c.query(`SELECT 1 FROM issuance_batches WHERE id=$1 AND organization_id=$2`, [id, orgId])).rowCount) throw E.notFound('Lot');
+      return {
+        rows: (await c.query(`SELECT r.row_number, r.raw_data, r.normalized_data, r.validation_status, r.error_details, r.processing_status, r.processing_error, c.public_id FROM issuance_batch_rows r LEFT JOIN certificates c ON c.id=r.certificate_id WHERE r.batch_id=$1 AND r.organization_id=$2 ORDER BY r.row_number`, [id, orgId])).rows,
+        orgName: (await c.query(`SELECT COALESCE(trade_name, legal_name) AS n FROM organizations WHERE id=$1`, [orgId])).rows[0]?.n as string,
+      };
+    });
+    return reply.header('content-type', XLSX_MIME).header('content-disposition', 'attachment; filename="rapport-import.xlsx"').send(await buildBatchReport(rows, orgName));
   });
   app.get('/credits/check', { preHandler: requirePerm('certificate.issue', 'csv.import') }, async (req) => {
     const n = parse(z.object({ needed: z.coerce.number().int().min(1).default(1) }), req.query).needed; return { sufficient: await quotaOk(orgOf(req), n) };

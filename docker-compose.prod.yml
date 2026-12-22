@@ -1,13 +1,131 @@
-# Surcouche production : TLS automatique (Let's Encrypt) via Caddy. Usage :
-#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+
+# ============================================================
+# SangoCertChain — Docker Compose Production
+# Architecture : Traefik centralisé
+# ============================================================
+
 services:
+
+  # ----------------------------------------------------------
+  # FRONTEND
+  # Exposé publiquement via le Traefik central
+  # ----------------------------------------------------------
   web:
     ports: !reset []
-  caddy:
-    image: caddy:2-alpine
+
+    networks:
+      default: {}
+      sango-external:
+        aliases:
+          - sango-web
+      traefik-public: {}
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-public"
+
+      # Router HTTPS
+      - "traefik.http.routers.sangocertchain-web.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.sangocertchain-web.entrypoints=websecure"
+      - "traefik.http.routers.sangocertchain-web.tls=true"
+      - "traefik.http.routers.sangocertchain-web.tls.certresolver=letsencrypt"
+
+      # Service frontend
+      - "traefik.http.services.sangocertchain-web.loadbalancer.server.port=80"
+
+  # ----------------------------------------------------------
+  # VAULT
+  # Service interne uniquement
+  # ----------------------------------------------------------
+  vault:
+    image: hashicorp/vault:1.17
     restart: unless-stopped
-    ports: ["80:80", "443:443"]
-    environment: { DOMAIN: "${DOMAIN}" }
-    volumes: [ "./deploy/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data" ]
-    depends_on: [web]
-volumes: { caddydata: {} }
+
+    command:
+      - server
+
+    environment:
+      VAULT_ADDR: "http://127.0.0.1:28200"
+      VAULT_LOCAL_CONFIG: >-
+        storage "file" {
+          path = "/vault/file"
+        }
+        listener "tcp" {
+          address = "0.0.0.0:28200"
+          tls_disable = 1
+        }
+        disable_mlock = true
+        api_addr = "http://vault:28200"
+
+    volumes:
+      - vault_data:/vault/file
+      - vault_logs:/vault/logs
+
+    networks:
+      - default
+
+  # ----------------------------------------------------------
+  # API
+  # Service interne uniquement
+  # ----------------------------------------------------------
+  api:
+    command:
+      - node
+      - vault-bootstrap.mjs
+      - dist/server.js
+
+    environment:
+      VAULT_ADDR: "http://vault:28200"
+      VAULT_TOKEN: "${VAULT_API_TOKEN}"
+      VAULT_SECRET_PATH: "secret/sangocertchain"
+
+    networks:
+      - default
+
+  # ----------------------------------------------------------
+  # WORKER
+  # Service interne uniquement
+  # ----------------------------------------------------------
+  worker:
+    command:
+      - node
+      - vault-bootstrap.mjs
+      - dist/worker.js
+
+    environment:
+      VAULT_ADDR: "http://vault:28200"
+      VAULT_TOKEN: "${VAULT_API_TOKEN}"
+      VAULT_SECRET_PATH: "secret/sangocertchain"
+
+    networks:
+      - default
+
+
+# ============================================================
+# VOLUMES PERSISTANTS
+# ============================================================
+
+volumes:
+  vault_data: {}
+  vault_logs: {}
+
+
+# ============================================================
+# RÉSEAUX
+# ============================================================
+
+networks:
+
+  # Réseau interne du projet
+  default:
+    driver: bridge
+
+  # Réseau partagé existant de SangoTech
+  sango-external:
+    external: true
+    name: boardgame_by_sangotech_external
+
+  # Réseau public partagé avec Traefik central
+  traefik-public:
+    external: true
+    name: traefik-public

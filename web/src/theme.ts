@@ -4,7 +4,7 @@
  * - Résolution : 'auto' suit la préférence système (`prefers-color-scheme`).
  * - Application : attribute `data-theme` sur `<html>` + `color-scheme` + meta theme-color.
  *
- * Le script inline d'`index.html` résout le thème AVANT le chargement du CSS (pas de FOUC).
+ * `theme-bootstrap.js` résout le thème AVANT le chargement du bundle applicatif (pas de FOUC).
  * `initTheme()` réapplique la valeur (idempotent) et branche le listener système.
  */
 import { useEffect, useState } from 'react';
@@ -43,7 +43,7 @@ function applyToDom(resolved: ResolvedTheme): void {
   html.setAttribute('data-theme', resolved);
   html.style.colorScheme = resolved;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.content = resolved === 'dark' ? '#0F1115' : '#173B67';
+  if (meta) meta.content = resolved === 'dark' ? '#0B0920' : '#4C1D95';
 }
 
 function emit(preference: ThemePreference, resolved: ResolvedTheme): void {
@@ -102,10 +102,15 @@ export interface UseThemeResult {
 
 /** Hook React : renvoie la préférence courante et les actions. */
 export function useTheme(): UseThemeResult {
-  const [preference, setPreference] = useState<ThemePreference>(() => getThemePreference());
-  const [resolved, setResolved] = useState<ResolvedTheme>(() => getResolvedTheme());
+  const isPrerendered = typeof document !== 'undefined' && document.getElementById('root')?.getAttribute('data-prerendered') === 'true';
+  const [preference, setPreference] = useState<ThemePreference>(() => isPrerendered ? 'auto' : getThemePreference());
+  const [resolved, setResolved] = useState<ResolvedTheme>(() => isPrerendered ? 'light' : getResolvedTheme());
 
   useEffect(() => {
+    if (isPrerendered) {
+      setPreference(getThemePreference());
+      setResolved(getResolvedTheme());
+    }
     const onChange = (e: Event) => {
       const d = (e as CustomEvent<{ preference: ThemePreference; resolved: ResolvedTheme }>).detail;
       setPreference(d.preference);
@@ -113,7 +118,7 @@ export function useTheme(): UseThemeResult {
     };
     window.addEventListener(EVENT, onChange);
     return () => window.removeEventListener(EVENT, onChange);
-  }, []);
+  }, [isPrerendered]);
 
   return {
     preference,

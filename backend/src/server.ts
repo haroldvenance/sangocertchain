@@ -6,12 +6,13 @@ import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
-import { config, assertProductionConfig, SESSION_COOKIE_ALIASES } from './config.js';
+import { config, assertProductionConfig, SESSION_COOKIE_ALIASES, PORTAL_COOKIE_ALIASES } from './config.js';
 import { AppError, E } from './errors.js';
 import { authRoutes } from './routes/auth.js';
 import { orgRoutes } from './routes/org.js';
 import { certRoutes } from './routes/certs.js';
 import { publicRoutes } from './routes/public.js';
+import { portalSpaceRoutes } from './routes/portal-space.js';
 import { adminRoutes } from './routes/admin.js';
 import { ensureBucket } from './storage.js';
 import { pool } from './db.js';
@@ -40,7 +41,7 @@ export async function buildApp() {
   app.addHook('onRequest', async (req) => {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
     const cookies = req.cookies ?? {};
-    const hasSession = SESSION_COOKIE_ALIASES.some((n) => typeof cookies[n] === 'string' && cookies[n]);
+    const hasSession = [...SESSION_COOKIE_ALIASES, ...PORTAL_COOKIE_ALIASES].some((n) => typeof cookies[n] === 'string' && cookies[n]);
     if (!hasSession) return;
 
     const hasCustomHeader = req.headers['x-requested-with'] === 'sangocertchain';
@@ -80,7 +81,7 @@ export async function buildApp() {
   app.setNotFoundHandler((req, reply) => reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route introuvable.', requestId: req.id } }));
 
   await app.register(async (api) => {
-    await api.register(publicRoutes); await api.register(authRoutes); await api.register(orgRoutes);
+    await api.register(publicRoutes); await api.register(portalSpaceRoutes); await api.register(authRoutes); await api.register(orgRoutes);
     await api.register(certRoutes); await api.register(adminRoutes);
   }, { prefix: '/api' });
 

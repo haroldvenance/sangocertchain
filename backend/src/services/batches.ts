@@ -9,13 +9,16 @@ import { putObject } from '../storage.js';
 import { sha256Hex } from '../crypto.js';
 import { createDraft, issueCertificate, requireValidatedOrg, type Actor } from './issue.js';
 import { balance } from './ledger.js';
+import { ensureBeneficiary, previewIdentity } from './identity.js';
+import { isValidBirthDate } from '../identity.js';
+import { parseImportWorkbook, XLSX_MIME } from './spreadsheet.js';
 
-export const CSV_COLUMNS = ['certificate_type_code', 'first_name', 'last_name', 'email', 'phone', 'external_reference', 'title', 'description',
+export const CSV_COLUMNS = ['certificate_type_code', 'first_name', 'last_name', 'birth_date', 'email', 'phone', 'external_reference', 'title', 'description',
   'start_date', 'end_date', 'issue_date', 'signatory_name', 'signatory_title', 'grade_or_mention'] as const;
-export const CSV_TEMPLATE = CSV_COLUMNS.join(',') + '\nCERT_FORMATION,Awa,Ngono,awa@example.com,+237600000000,REF-001,Formation Excel avancé,,2026-01-05,2026-01-30,2026-02-02,Dr Paul Mbarga,Directeur,\n';
+export const CSV_TEMPLATE = CSV_COLUMNS.join(',') + '\nCERT_FORMATION,Awa,Ngono,1995-06-14,awa@example.com,+237600000000,REF-001,Formation Excel avancé,,2026-01-05,2026-01-30,2026-02-02,Dr Paul Mbarga,Directeur,\n';
 
 /** Round-trip ISO strict : rejette 2026-02-30, 2026-13-01, 2026-02-29 (2026 non bissextile), etc. */
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format AAAA-MM-JJ attendu').refine((s) => {
+const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date invalide : utilisez le format jj/mm/aaaa').refine((s) => {
   const d = new Date(s + 'T00:00:00Z');
   if (Number.isNaN(d.getTime())) return false;
   return d.toISOString().slice(0, 10) === s;
@@ -41,6 +44,7 @@ export function isFormulaInjection(field: string, value: string): boolean {
 const rowSchema = z.object({
   certificate_type_code: z.string().trim().min(1, 'Type requis'),
   first_name: z.string().trim().min(1, 'Prénom requis').max(120), last_name: z.string().trim().min(1, 'Nom requis').max(120),
+  birth_date: z.string().trim().refine(isValidBirthDate, 'Date de naissance requise et valide (jj/mm/aaaa)'),
   email: z.string().trim().transform((s) => s || undefined).pipe(z.string().email('E-mail invalide').optional()),
   phone: z.string().trim().transform((s) => s || undefined).pipe(z.string().regex(/^\+?[0-9 ()-]{6,20}$/, 'Téléphone invalide').optional()),
   external_reference: optStr, title: z.string().trim().min(3, 'Intitulé requis').max(300), description: optStr,
@@ -51,34 +55,54 @@ const rowSchema = z.object({
 
 export interface RowError { field: string; code: string; message: string }
 
-export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filename: string) {
-  if (file.length > config.limits.csvMaxBytes) throw E.validation(undefined, 'Fichier trop volumineux.');
-  let records: Record<string, string>[];
-  try {
-    records = parse(file, { columns: (h: string[]) => h.map((x) => x.trim().toLowerCase().replace(/^\uFEFF/, '')), skip_empty_lines: true, bom: true, relax_column_count: false, trim: true });
-  } catch { throw new (await import('../errors.js')).AppError(400, 'CSV_INVALID_FORMAT', 'Le fichier CSV est illisible (séparateur virgule, UTF-8, en-têtes attendus).'); }
-  if (!records.length) throw E.validation(undefined, 'Le fichier ne contient aucune ligne.');
-  if (records.length > config.limits.csvMaxRows) throw E.validation(undefined, `Maximum ${config.limits.csvMaxRows} lignes par lot.`);
-  const cols = Object.keys(records[0]);
-  const missing = CSV_COLUMNS.filter((c) => !cols.includes(c));
-  if (missing.length) throw new (await import('../errors.js')).AppError(400, 'CSV_INVALID_FORMAT', `Colonnes manquantes : ${missing.join(', ')}`);
+/** Ordre d'ouverture d'un .xlsx (zip) : « PK\x03\x04 ». Le type RÉEL prime sur l'extension. */
+const isXlsx = (b: Buffer) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
+const isOleXls = (b: Buffer) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
+const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 
-  const key = `${orgId}/batches/${sha256Hex(file).slice(0, 16)}-${Date.now()}.csv`;
-  await putObject(key, file, 'text/csv');
+export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filename: string) {
+  const { AppError } = await import('../errors.js');
+  if (isOleXls(file)) throw new AppError(400, 'XLSX_INVALID_FORMAT', 'Format Excel ancien (.xls) non pris en charge : enregistrez le fichier au format .xlsx.');
+  const xlsx = isXlsx(file);
+  if (file.length > (xlsx ? config.limits.xlsxMaxBytes : config.limits.csvMaxBytes)) throw E.validation(undefined, 'Fichier trop volumineux.');
+  let records: Record<string, string>[]; let rowNumbers: number[];
+  if (xlsx) {
+    ({ records, rowNumbers } = await parseImportWorkbook(file)); // gabarit Excel : n° de ligne = n° de ligne dans Excel
+  } else {
+    try {
+      records = parse(file, { columns: (h: string[]) => h.map((x) => x.trim().toLowerCase().replace(/^\uFEFF/, '')), skip_empty_lines: true, bom: true, relax_column_count: false, trim: true });
+    } catch { throw new AppError(400, 'CSV_INVALID_FORMAT', 'Le fichier est illisible : utilisez le gabarit Excel (.xlsx).'); }
+    rowNumbers = records.map((_, i) => i + 2);
+  }
+  if (!records.length) throw E.validation(undefined, 'Le fichier ne contient aucune ligne à importer.');
+  if (records.length > config.limits.csvMaxRows) throw E.validation(undefined, `Maximum ${config.limits.csvMaxRows} lignes par lot.`);
+  if (!xlsx) {
+    const cols = Object.keys(records[0]);
+    const missing = CSV_COLUMNS.filter((c) => !cols.includes(c));
+    if (missing.length) throw new AppError(400, 'CSV_INVALID_FORMAT', `Colonnes manquantes : ${missing.join(', ')}`);
+  }
+
+  const key = `${orgId}/batches/${sha256Hex(file).slice(0, 16)}-${Date.now()}.${xlsx ? 'xlsx' : 'csv'}`;
+  await putObject(key, file, xlsx ? XLSX_MIME : 'text/csv');
 
   return tx({ orgId }, async (c) => {
     await requireValidatedOrg(c, orgId);
-    const types = new Map((await c.query(`SELECT id, code FROM certificate_types WHERE is_active AND (organization_id IS NULL OR organization_id=$1)`, [orgId])).rows.map((r) => [r.code, r.id]));
+    // Le gabarit propose les NOMS des types ; l'import CSV historique utilise les CODES : on accepte les deux.
+    const typeIndex = new Map<string, string>();
+    for (const r of (await c.query(`SELECT code, name FROM certificate_types WHERE is_active AND (organization_id IS NULL OR organization_id=$1) ORDER BY organization_id NULLS FIRST`, [orgId])).rows) {
+      typeIndex.set(fold(r.code), r.code); typeIndex.set(fold(r.name), r.code);
+    }
     const batch = (await c.query(
       `INSERT INTO issuance_batches(organization_id, uploaded_by, original_filename, original_file_key, file_hash, total_rows)
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`, [orgId, a.userId, filename.slice(0, 200), key, sha256Hex(file), records.length])).rows[0].id as string;
     const seen = new Set<string>();
+    const fileIdentities = new Map<string, Set<string>>(); // clé d'identité → dates de naissance vues dans le fichier
     let valid = 0, invalid = 0, dup = 0;
     for (let i = 0; i < records.length; i++) {
       const raw = records[i]; const errors: RowError[] = [];
       // 1) Détection d'injection de formules AVANT tout autre traitement.
       for (const [k, v] of Object.entries(raw)) {
-        if (isFormulaInjection(k, v)) errors.push({ field: k, code: 'CSV_FORMULA_INJECTION', message: 'Valeur interdite (commence par = + - @ ou tabulation).' });
+        if (isFormulaInjection(k, v)) errors.push({ field: k, code: 'CSV_FORMULA_INJECTION', message: 'Valeur interdite : formule ou texte commençant par = + - @ (collez la valeur, pas la formule).' });
       }
       // 2) Validation Zod (indépendante, s'ajoute aux erreurs).
       const parsed = rowSchema.safeParse(raw);
@@ -87,22 +111,40 @@ export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filenam
       let normalized: any = null;
       if (parsed.success && !errors.length) {
         normalized = parsed.data;
-        if (!types.has(normalized.certificate_type_code)) { status = 'INVALID'; errors.push({ field: 'certificate_type_code', code: 'CSV_TYPE_UNKNOWN', message: 'Type de certificat inconnu.' }); }
+        const typeCode = typeIndex.get(fold(normalized.certificate_type_code));
+        if (!typeCode) { status = 'INVALID'; errors.push({ field: 'certificate_type_code', code: 'CSV_TYPE_UNKNOWN', message: 'Type de certificat inconnu.' }); }
         else {
-          const k = [normalized.certificate_type_code, (normalized.email ?? `${normalized.first_name}|${normalized.last_name}|${normalized.external_reference ?? ''}`).toLowerCase(), normalized.title.toLowerCase(), normalized.issue_date].join('#');
+          normalized.certificate_type_code = typeCode; // forme canonique (code) pour la suite du traitement
+          const idKey = (await c.query(`SELECT identity_key($1,$2) AS k`, [normalized.first_name, normalized.last_name])).rows[0].k;
+          const k = [normalized.certificate_type_code, `${idKey}|${normalized.birth_date}`, normalized.title.toLowerCase(), normalized.issue_date].join('#');
           const inDb = await c.query(
             `SELECT 1 FROM certificates ce JOIN beneficiaries b ON b.id=ce.beneficiary_id JOIN certificate_types t ON t.id=ce.certificate_type_id
              WHERE ce.organization_id=$1 AND t.code=$2 AND lower(ce.title)=lower($3) AND ce.issue_date=$4 AND ce.business_status IN ('ISSUED','ISSUING','PENDING_APPROVAL')
-               AND (($5::text IS NOT NULL AND b.email=$5) OR ($5::text IS NULL AND lower(b.first_name)=lower($6) AND lower(b.last_name)=lower($7))) LIMIT 1`,
-            [orgId, normalized.certificate_type_code, normalized.title, normalized.issue_date, normalized.email ?? null, normalized.first_name, normalized.last_name]);
+               AND b.person_id IN (SELECT id FROM persons WHERE status='ACTIVE' AND identity_key=$5 AND birth_date=$6) LIMIT 1`,
+            [orgId, normalized.certificate_type_code, normalized.title, normalized.issue_date, idKey, normalized.birth_date]);
           if (seen.has(k) || inDb.rowCount) { status = 'DUPLICATE'; errors.push({ field: '', code: 'CSV_DUPLICATE', message: seen.has(k) ? 'Doublon dans le fichier.' : 'Certificat identique déjà existant.' }); }
           seen.add(k);
+        }
+      }
+      // 3) Identité globale : nouvelle personne / même personne (rattachement) / homonyme (refusé sans confirmation).
+      if (status === 'VALID' && normalized) {
+        const idn = await previewIdentity(orgId, normalized.first_name, normalized.last_name, normalized.birth_date);
+        const key = (await c.query(`SELECT identity_key($1,$2) AS k`, [normalized.first_name, normalized.last_name])).rows[0].k as string;
+        const births = fileIdentities.get(key) ?? new Set<string>();
+        if (idn.status === 'HOMONYM') {
+          status = 'INVALID'; errors.push({ field: 'birth_date', code: 'CSV_IDENTITY_HOMONYM', message: 'Un homonyme existe (même nom, autre date de naissance) : créez d’abord la fiche dans « Bénéficiaires » en confirmant l’homonymie.' });
+        } else if (idn.status === 'NONE' && births.size && !births.has(normalized.birth_date)) {
+          // Deux NOUVELLES personnes de même nom dans le fichier : l'homonymie doit être confirmée explicitement, pas déduite.
+          status = 'INVALID'; errors.push({ field: 'birth_date', code: 'CSV_IDENTITY_HOMONYM', message: 'Homonyme dans le fichier (même nom, autre date de naissance) : créez-les d’abord dans « Bénéficiaires » en confirmant l’homonymie.' });
+        } else {
+          births.add(normalized.birth_date); fileIdentities.set(key, births);
+          normalized.identity_status = idn.status; if (idn.identifier) normalized.person_identifier = idn.identifier;
         }
       }
       if (status === 'VALID') valid++; else if (status === 'INVALID') invalid++; else dup++;
       await c.query(
         `INSERT INTO issuance_batch_rows(organization_id, batch_id, row_number, raw_data, normalized_data, validation_status, error_details)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`, [orgId, batch, i + 2, JSON.stringify(raw), normalized ? JSON.stringify(normalized) : null, status, JSON.stringify(errors)]);
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`, [orgId, batch, rowNumbers[i], JSON.stringify(raw), normalized ? JSON.stringify(normalized) : null, status, JSON.stringify(errors)]);
     }
     await c.query(`UPDATE issuance_batches SET valid_rows=$2, invalid_rows=$3, duplicate_rows=$4 WHERE id=$1`, [batch, valid, invalid, dup]);
     await audit(c, { actor: a.userId, orgId, action: 'batch.upload', resourceType: 'batch', resourceId: batch, ip: a.ip, ua: a.ua, metadata: { total: records.length, valid, invalid, dup } });
@@ -162,14 +204,11 @@ export async function processBatchRow(p: { orgId: string; batchId: string; rowId
   try {
     if (!certId) {
       const n = row.normalized_data;
-      const ids = await tx({ orgId }, async (c) => {
-        let ben = n.email ? (await c.query(`SELECT id FROM beneficiaries WHERE organization_id=$1 AND email=$2`, [orgId, n.email])).rows[0] : undefined;
-        if (!ben) ben = (await c.query(
-          `INSERT INTO beneficiaries(organization_id, first_name, last_name, email, phone, external_reference) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-          [orgId, n.first_name, n.last_name, n.email ?? null, n.phone ?? null, n.external_reference ?? null])).rows[0];
-        const t = (await c.query(`SELECT id FROM certificate_types WHERE code=$1 AND (organization_id IS NULL OR organization_id=$2) LIMIT 1`, [n.certificate_type_code, orgId])).rows[0];
-        return `${ben.id}|${t.id}`;
-      });
+      // Identité globale : crée la personne, ou rattache la personne existante (même nom + même date de naissance).
+      const ben = await ensureBeneficiary({ orgId, userId: a.userId, ip: a.ip }, {
+        firstName: n.first_name, lastName: n.last_name, birthDate: n.birth_date, email: n.email, phone: n.phone, externalReference: n.external_reference });
+      const typeId = await tx({ orgId }, async (c) => (await c.query(`SELECT id FROM certificate_types WHERE code=$1 AND (organization_id IS NULL OR organization_id=$2) LIMIT 1`, [n.certificate_type_code, orgId])).rows[0].id);
+      const ids = `${ben.id}|${typeId}`;
       const [beneficiaryId, certificateTypeId] = ids.split('|');
       certId = await createDraft(orgId, a, {
         beneficiaryId, certificateTypeId, title: n.title, description: n.description, issueDate: n.issue_date, startDate: n.start_date, endDate: n.end_date,

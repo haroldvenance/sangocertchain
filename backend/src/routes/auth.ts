@@ -5,10 +5,10 @@ import { z } from 'zod';
 import { sys } from '../db.js';
 import { E, AppError } from '../errors.js';
 import { audit } from '../audit.js';
-import { config } from '../config.js';
+import { config, SESSION_COOKIE_ALIASES } from '../config.js';
 import { enqueue } from '../jobs.js';
-import { COOKIE, authenticate, createSession } from '../auth.js';
-import { hashPassword, newTotpSecret, passwordPolicyError, randomToken, sha256Hex, verifyPassword, verifyTotp } from '../crypto.js';
+import { authenticate, createSession, verifyTotpOnce } from '../auth.js';
+import { hashPassword, newTotpSecret, passwordPolicyError, randomToken, sha256Hex, verifyPassword } from '../crypto.js';
 
 const pw = z.string().superRefine((v, ctx) => { const e = passwordPolicyError(v); if (e) ctx.addIssue({ code: 'custom', message: e }); });
 const DUMMY = 'scrypt$AAAAAAAAAAAAAAAAAAAAAA==$' + Buffer.alloc(64).toString('base64');
@@ -57,7 +57,7 @@ export async function authRoutes(app: FastifyInstance) {
     if (!okPw) return fail('bad_password');
     if (u.mfa_enabled) {
       if (!b.otp) return reply.code(200).send({ mfaRequired: true });
-      if (!verifyTotp(u.mfa_secret, b.otp)) return fail('bad_otp');
+      if (!u.mfa_secret || !await verifyTotpOnce(u.id, u.mfa_secret, b.otp)) return fail('bad_otp');
     }
     await sys(async (c) => {
       await c.query(`UPDATE users SET failed_attempts=0, locked_until=NULL, last_login_at=now() WHERE id=$1`, [u.id]);
@@ -68,9 +68,12 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   app.post('/auth/logout', async (req, reply) => {
-    const t = req.cookies[COOKIE];
-    if (t) await sys((c) => c.query(`UPDATE sessions SET revoked_at=now() WHERE token_hash=$1`, [sha256Hex(t)]));
-    reply.clearCookie(COOKIE, { path: '/' });
+    const tokens = SESSION_COOKIE_ALIASES.map((name) => req.cookies?.[name]).filter((value): value is string => typeof value === 'string' && value.length > 0);
+    if (tokens.length) await sys((c) => c.query(
+      `UPDATE sessions SET revoked_at=now() WHERE token_hash=ANY($1::text[])`, [tokens.map(sha256Hex)],
+    ));
+    const clearOptions = { path: '/', secure: config.cookiePrefixed || config.cookieSecure };
+    for (const name of SESSION_COOKIE_ALIASES) reply.clearCookie(name, clearOptions);
     return { ok: true };
   });
 
@@ -91,7 +94,7 @@ export async function authRoutes(app: FastifyInstance) {
   app.post('/auth/mfa/enable', { preHandler: authenticate(true), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
     const { otp } = parse(z.object({ otp: z.string() }), req.body);
     const u = await sys(async (c) => (await c.query(`SELECT mfa_secret FROM users WHERE id=$1`, [req.auth!.userId])).rows[0]);
-    if (!u?.mfa_secret || !verifyTotp(u.mfa_secret, otp)) throw new AppError(400, 'MFA_INVALID_CODE', 'Code invalide.');
+    if (!u?.mfa_secret || !await verifyTotpOnce(req.auth!.userId, u.mfa_secret, otp)) throw new AppError(400, 'MFA_INVALID_CODE', 'Code invalide ou déjà utilisé.');
     await sys(async (c) => {
       await c.query(`UPDATE users SET mfa_enabled=true WHERE id=$1`, [req.auth!.userId]);
       await c.query(`UPDATE sessions SET mfa_verified=true WHERE id=$1`, [req.auth!.sessionId]);

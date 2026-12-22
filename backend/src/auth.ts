@@ -13,7 +13,7 @@ export const SENSITIVE_PERMS = [
   'organization.manage_users', 'organization.manage',
 ];
 
-export interface Membership { orgId: string; orgName: string; orgStatus: string; role: string; permissions: string[]; requireApproval: boolean }
+export interface Membership { orgId: string; orgName: string; orgLogo: string | null; orgStatus: string; role: string; permissions: string[]; requireApproval: boolean }
 export interface AuthCtx {
   userId: string; sessionId: string; email: string; firstName: string; lastName: string; isPlatformAdmin: boolean;
   mfaEnabled: boolean; memberships: Membership[]; active?: Membership; mustSetupMfa: boolean;
@@ -44,7 +44,7 @@ export async function createSession(userId: string, reply: FastifyReply, mfaVeri
     maxAge: config.sessionHours * 3600,
   });
   // En prod : invalidité contrôlée de l'ancien cookie (nom historique).
-  if (config.cookiePrefixed) reply.clearCookie('sct_session', { path: '/' });
+  if (config.cookiePrefixed) reply.clearCookie('sct_session', { path: '/', secure: config.cookiePrefixed || config.cookieSecure });
 }
 
 export async function loadAuth(req: FastifyRequest): Promise<AuthCtx | null> {
@@ -57,7 +57,7 @@ export async function loadAuth(req: FastifyRequest): Promise<AuthCtx | null> {
        WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at > now()`, [sha256Hex(token)])).rows[0];
     if (!r || r.status !== 'ACTIVE') return null;
     const m = (await c.query(
-      `SELECT m.organization_id, o.legal_name, o.trade_name, o.status, o.require_approval, m.role_code,
+      `SELECT m.organization_id, o.legal_name, o.trade_name, o.logo_url, o.status, o.require_approval, m.role_code,
               COALESCE((SELECT array_agg(permission_code) FROM role_permissions rp WHERE rp.role_code=m.role_code),'{}') AS perms
        FROM organization_memberships m JOIN organizations o ON o.id=m.organization_id
        WHERE m.user_id=$1 AND m.status='ACTIVE' ORDER BY m.created_at`, [r.id])).rows;
@@ -65,7 +65,7 @@ export async function loadAuth(req: FastifyRequest): Promise<AuthCtx | null> {
   });
   if (!s) return null;
   const memberships: Membership[] = s.m.map((x: any) => ({
-    orgId: x.organization_id, orgName: x.trade_name || x.legal_name, orgStatus: x.status,
+    orgId: x.organization_id, orgName: x.trade_name || x.legal_name, orgLogo: x.logo_url, orgStatus: x.status,
     role: x.role_code, permissions: x.perms, requireApproval: x.require_approval,
   }));
   const wanted = req.headers['x-org-id'];

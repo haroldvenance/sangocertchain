@@ -14,8 +14,8 @@ export interface VerifyResult {
   issuer?: string;
   certificateType?: string;
   issueDate?: string;
-  beneficiaryName?: string;
   replacedBy?: string;
+  publicPreviewAvailable?: boolean;
   proof?: {
     anchorStatus: string;
     transactionHash?: string | null;
