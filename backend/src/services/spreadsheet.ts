@@ -34,6 +34,25 @@ export const IMPORT_COLUMNS: ImportColumn[] = [
   { key: 'signatory_title', label: 'Fonction du signataire', kind: 'required', width: 24, type: 'text', note: 'Ex. : Directeur.', aliases: ['fonction', 'fonction signataire'] },
   { key: 'external_reference', label: 'Référence interne', kind: 'optional', width: 20, type: 'text', note: 'Votre propre référence (facultatif).', aliases: ['reference', 'reference interne'] },
 ];
+const TYPE_COLUMNS: Record<string, ImportColumn[]> = {
+  STAGE_ACAD: [
+    { key: 'academic_institution', label: 'Établissement scolaire', kind: 'optional', width: 28, type: 'text', note: 'Établissement où le stage a été effectué.' },
+    { key: 'academic_major', label: 'Filière / Mention', kind: 'optional', width: 24, type: 'text', note: 'Filière ou mention académique.' },
+  ],
+  STAGE_PRO: [
+    { key: 'domain', label: 'Domaine', kind: 'optional', width: 24, type: 'text', note: 'Domaine professionnel du stage.' },
+    { key: 'missions', label: 'Missions', kind: 'optional', width: 40, type: 'text', note: 'Missions réalisées pendant le stage.' },
+  ],
+  FORMATION: [
+    { key: 'duration', label: 'Durée', kind: 'optional', width: 18, type: 'text', note: 'Durée de la formation.' },
+    { key: 'level', label: 'Niveau', kind: 'optional', width: 18, type: 'text', note: 'Niveau de la formation.' },
+    { key: 'skills', label: 'Compétences', kind: 'optional', width: 40, type: 'text', note: 'Compétences acquises.' },
+  ],
+};
+export const IMPORT_TYPE_CODES = Object.keys(TYPE_COLUMNS);
+const columnsFor = (typeCode?: string) => typeCode && TYPE_COLUMNS[typeCode]
+  ? [...IMPORT_COLUMNS.filter((c) => c.key !== 'certificate_type_code'), ...TYPE_COLUMNS[typeCode]]
+  : IMPORT_COLUMNS;
 const DATE_KEYS = new Set(IMPORT_COLUMNS.filter((c) => c.type === 'date').map((c) => c.key));
 const KIND_COLOR: Record<ColKind, { head: string; tint: string }> = {
   required: { head: 'FF6D28D9', tint: 'FFF5F0FF' },
@@ -45,7 +64,7 @@ const MAX_DATA_ROWS = config.limits.csvMaxRows;
 const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[*’'`´._\-\s]+/g, ' ').trim();
 const HEADER_MAP: Map<string, string> = (() => {
   const m = new Map<string, string>();
-  for (const c of IMPORT_COLUMNS) for (const k of [c.label, c.key, ...(c.aliases ?? [])]) m.set(fold(k), c.key);
+  for (const c of [...IMPORT_COLUMNS, ...Object.values(TYPE_COLUMNS).flat()]) for (const k of [c.label, c.key, ...(c.aliases ?? [])]) m.set(fold(k), c.key);
   return m;
 })();
 const labelOf = (key: string) => IMPORT_COLUMNS.find((c) => c.key === key)!;
@@ -100,7 +119,7 @@ function cellText(v: ExcelJS.CellValue, key: string): string {
 export interface ParsedSheet { records: Record<string, string>[]; rowNumbers: number[] }
 
 /** Lit le classeur et renvoie des enregistrements aux NOMS TECHNIQUES (même forme que le CSV) + n° de ligne Excel. */
-export async function parseImportWorkbook(file: Buffer): Promise<ParsedSheet> {
+export async function parseImportWorkbook(file: Buffer, typeCode?: string): Promise<ParsedSheet> {
   inspectZip(file);
   const wb = new ExcelJS.Workbook();
   try { await wb.xlsx.load(file as any); }
@@ -114,16 +133,18 @@ export async function parseImportWorkbook(file: Buffer): Promise<ParsedSheet> {
     const k = HEADER_MAP.get(fold(cellText(cell.value, '')));
     if (k && ![...colToKey.values()].includes(k)) colToKey.set(col, k);
   });
+  const columns = columnsFor(typeCode);
   const present = new Set(colToKey.values());
-  const missing = IMPORT_COLUMNS.filter((c) => c.kind === 'required' && !present.has(c.key)).map((c) => c.label);
+  const missing = columns.filter((c) => c.kind === 'required' && !present.has(c.key)).map((c) => c.label);
   if (missing.length) throw new AppError(400, 'XLSX_MISSING_COLUMNS', `Colonnes manquantes en ligne 1 : ${missing.join(', ')}. Utilisez le gabarit téléchargé sans modifier les en-têtes.`);
 
   const records: Record<string, string>[] = []; const rowNumbers: number[] = [];
   ws.eachRow({ includeEmpty: false }, (row, n) => {
     if (n === 1 || !row.hasValues) return;
     const rec: Record<string, string> = {};
-    for (const c of IMPORT_COLUMNS) rec[c.key] = '';
+    for (const c of columns) rec[c.key] = '';
     for (const [col, key] of colToKey) rec[key] = cellText(row.getCell(col).value, key);
+    if (typeCode) rec.certificate_type_code = typeCode; // un type choisi dans l’interface prime aux cellules du fichier
     if (Object.values(rec).every((v) => v === '')) return;         // ligne vide
     if (EXAMPLE_PREFIX.test(rec.external_reference)) return;        // ligne d'exemple du gabarit
     if (records.length >= MAX_DATA_ROWS + 1) throw new AppError(400, 'VALIDATION_ERROR', `Maximum ${MAX_DATA_ROWS} lignes par lot.`);
@@ -138,20 +159,22 @@ const addValidation = (ws: ExcelJS.Worksheet, range: string, v: Record<string, u
 
 const thin = { style: 'thin' as const, color: { argb: 'FFD9D2EE' } };
 
-export async function buildImportTemplate(o: { orgName: string; types: { code: string; name: string }[] }): Promise<Buffer> {
+export async function buildImportTemplate(o: { orgName: string; types: { code: string; name: string }[]; typeCode?: string }): Promise<Buffer> {
+  const columns = columnsFor(o.typeCode);
+  const selectedType = o.types.find((t) => t.code === o.typeCode);
   const wb = new ExcelJS.Workbook();
   wb.creator = 'SangoCertChain'; wb.created = new Date(); wb.title = 'Gabarit d’import en masse — SangoCertChain';
   const ws = wb.addWorksheet(IMPORT_SHEET, { views: [{ state: 'frozen', ySplit: 1, xSplit: 3, activeCell: 'A2' }], properties: { tabColor: { argb: 'FF6D28D9' } } });
   const guide = wb.addWorksheet('Mode d’emploi', { properties: { tabColor: { argb: 'FF16A34A' } }, views: [{ showGridLines: false }] });
-  const lists = wb.addWorksheet('Listes', { state: 'hidden' });
+  const lists = o.typeCode ? undefined : wb.addWorksheet('Listes', { state: 'hidden' });
 
   // Listes (types de CET organisme)
-  lists.getCell('A1').value = 'Types de certificat (ne pas modifier)';
-  o.types.forEach((t, i) => { lists.getCell(i + 2, 1).value = t.name; lists.getCell(i + 2, 2).value = t.code; });
+  if (lists) lists.getCell('A1').value = 'Types de certificat (ne pas modifier)';
+  o.types.forEach((t, i) => { if (lists) { lists.getCell(i + 2, 1).value = t.name; lists.getCell(i + 2, 2).value = t.code; } });
   const typeRange = `Listes!$A$2:$A$${Math.max(2, o.types.length + 1)}`;
 
   // En-têtes colorés selon l'importance
-  IMPORT_COLUMNS.forEach((c, i) => {
+  columns.forEach((c, i) => {
     const col = ws.getColumn(i + 1);
     col.width = c.width;
     const num = c.type === 'date' ? 'dd/mm/yyyy' : '@'; // texte brut : Excel ne transforme pas +237… ni les références en nombres
@@ -172,20 +195,23 @@ export async function buildImportTemplate(o: { orgName: string; types: { code: s
     phone: '+237 6 00 00 00 00', title: 'Formation Excel avancé', issue_date: new Date(Date.UTC(2026, 1, 2)), start_date: new Date(Date.UTC(2026, 0, 5)),
     end_date: new Date(Date.UTC(2026, 0, 30)), grade_or_mention: 'Bien', description: '', signatory_name: 'Dr Paul Mbarga', signatory_title: 'Directeur', external_reference: 'EXEMPLE — à supprimer',
   };
-  IMPORT_COLUMNS.forEach((c, i) => {
+  if (o.typeCode === 'STAGE_ACAD') Object.assign(ex, { academic_institution: 'Université Exemple', academic_major: 'Informatique' });
+  if (o.typeCode === 'STAGE_PRO') Object.assign(ex, { domain: 'Informatique', missions: 'Développement d’une application' });
+  if (o.typeCode === 'FORMATION') Object.assign(ex, { duration: '30 heures', level: 'Intermédiaire', skills: 'Bureautique, analyse' });
+  columns.forEach((c, i) => {
     const cell = ws.getCell(2, i + 1);
     cell.value = ex[c.key] as ExcelJS.CellValue;
     cell.font = { italic: true, color: { argb: 'FF8A7A00' } };
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF9C3' } };
   });
-  ws.getCell(2, IMPORT_COLUMNS.length).note = 'EXEMPLE : cette ligne est ignorée à l’import. Vous pouvez la supprimer ou l’écraser.';
+  ws.getCell(2, columns.length).note = 'EXEMPLE : cette ligne est ignorée à l’import. Vous pouvez la supprimer ou l’écraser.';
 
   // Contrôles de saisie (lignes 2 → 501) : listes, dates réelles, longueurs
   const last = MAX_DATA_ROWS + 1;
   const rng = (idx: number) => { const L = colLetter(idx + 1); return `${L}2:${L}${last}`; };
-  IMPORT_COLUMNS.forEach((c, i) => {
+  columns.forEach((c, i) => {
     const err = { showErrorMessage: true, errorStyle: 'stop' as const };
-    if (c.type === 'list') addValidation(ws, rng(i), { type: 'list', allowBlank: false, formulae: [typeRange], ...err, errorTitle: 'Type inconnu', error: 'Choisissez un type dans la liste déroulante.', showInputMessage: true, promptTitle: c.label, prompt: c.note });
+    if (c.type === 'list' && lists) addValidation(ws, rng(i), { type: 'list', allowBlank: false, formulae: [typeRange], ...err, errorTitle: 'Type inconnu', error: 'Choisissez un type dans la liste déroulante.', showInputMessage: true, promptTitle: c.label, prompt: c.note });
     else if (c.type === 'date' && c.birth) { // règle personnalisée : une vraie date, de 1900 jusqu'à AUJOURD'HUI (reste juste des années plus tard)
       const first = `${colLetter(i + 1)}2`;
       addValidation(ws, rng(i), { type: 'custom', allowBlank: true, formulae: [`AND(ISNUMBER(${first}),${first}>=DATE(1900,1,1),${first}<=TODAY())`], ...err, errorTitle: 'Date de naissance invalide', error: 'Saisissez une date de naissance valide (jj/mm/aaaa), pas dans le futur.', showInputMessage: true, promptTitle: c.label, prompt: c.note });
@@ -200,7 +226,7 @@ export async function buildImportTemplate(o: { orgName: string; types: { code: s
     B.alignment = { wrapText: true, vertical: 'top' }; A.alignment = { vertical: 'top', wrapText: true };
     if (style) Object.assign(A, { style: { ...A.style, ...style } });
   };
-  guide.mergeCells('B1:C1'); guide.getCell('B1').value = 'SangoCertChain — Gabarit d’import en masse'; guide.getCell('B1').font = { bold: true, size: 18, color: { argb: 'FF42137F' } };
+  guide.mergeCells('B1:C1'); guide.getCell('B1').value = `SangoCertChain — ${selectedType ? `Import ${selectedType.name}` : 'Gabarit d’import en masse'}`; guide.getCell('B1').font = { bold: true, size: 18, color: { argb: 'FF42137F' } };
   guide.getRow(1).height = 32;
   guide.mergeCells('B2:C2'); guide.getCell('B2').value = `Organisme : ${o.orgName}`; guide.getCell('B2').font = { color: { argb: 'FF64748B' } };
   let r = 4;
@@ -223,7 +249,7 @@ export async function buildImportTemplate(o: { orgName: string; types: { code: s
     ['Limites', `${MAX_DATA_ROWS} lignes maximum par import. Chaque certificat émis consomme 1 crédit.`],
     ['Ligne d’exemple', 'La ligne jaune (n° 2) est un exemple : elle est ignorée à l’import.']].forEach(([a, b]) => { put(r, a, b); guide.getCell(r, 2).font = { bold: true }; r += 1; });
   r += 1; H('Détail des colonnes');
-  IMPORT_COLUMNS.forEach((c) => { put(r, c.label + (c.kind === 'required' ? ' *' : ''), c.note); guide.getCell(r, 2).font = { bold: true, color: { argb: KIND_COLOR[c.kind].head } }; r += 1; });
+  columns.forEach((c) => { put(r, c.label + (c.kind === 'required' ? ' *' : ''), c.note); guide.getCell(r, 2).font = { bold: true, color: { argb: KIND_COLOR[c.kind].head } }; r += 1; });
 
   wb.views = [{ x: 0, y: 0, width: 20000, height: 12000, firstSheet: 0, activeTab: 0, visibility: 'visible' }];
   return Buffer.from(await wb.xlsx.writeBuffer());
@@ -245,23 +271,25 @@ const isoToCell = (k: string, v: string): ExcelJS.CellValue => (DATE_KEYS.has(k)
  * tel quel), onglet « Rapport » = toutes les lignes avec statut, identité et erreurs.
  */
 export async function buildBatchReport(rows: ReportRow[], orgName: string): Promise<Buffer> {
+  const typeCodes = [...new Set(rows.map((x) => x.raw_data?.certificate_type_code).filter((x): x is string => !!x))];
+  const repairColumns = typeCodes.length === 1 && TYPE_COLUMNS[typeCodes[0]] ? columnsFor(typeCodes[0]) : IMPORT_COLUMNS;
   const wb = new ExcelJS.Workbook(); wb.creator = 'SangoCertChain'; wb.created = new Date();
   const fix = wb.addWorksheet(IMPORT_SHEET, { views: [{ state: 'frozen', ySplit: 1 }], properties: { tabColor: { argb: 'FFDC2626' } } });
   const rep = wb.addWorksheet('Rapport', { views: [{ state: 'frozen', ySplit: 1 }], properties: { tabColor: { argb: 'FF6D28D9' } } });
 
-  IMPORT_COLUMNS.forEach((c, i) => {
+  repairColumns.forEach((c, i) => {
     fix.getColumn(i + 1).width = c.width;
     const h = fix.getCell(1, i + 1); h.value = c.kind === 'required' ? `${c.label} *` : c.label;
     h.fill = FILL(KIND_COLOR[c.kind].head); h.font = { bold: true, color: { argb: 'FFFFFFFF' } }; h.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
     if (c.type === 'date') fix.getColumn(i + 1).numFmt = 'dd/mm/yyyy'; else fix.getColumn(i + 1).numFmt = '@';
   });
-  const errCol = IMPORT_COLUMNS.length + 1;
+  const errCol = repairColumns.length + 1;
   fix.getColumn(errCol).width = 60; const eh = fix.getCell(1, errCol); eh.value = 'Erreurs à corriger (colonne ignorée à l’import)'; eh.font = { bold: true, color: { argb: 'FFB91C1C' } };
   fix.getRow(1).height = 36;
   let r = 2;
   for (const row of rows.filter((x) => x.validation_status !== 'VALID')) {
     const bad = new Set(row.error_details.map((e) => e.field).filter(Boolean));
-    IMPORT_COLUMNS.forEach((c, i) => {
+    repairColumns.forEach((c, i) => {
       const cell = fix.getCell(r, i + 1); cell.value = isoToCell(c.key, row.raw_data?.[c.key] ?? '');
       if (bad.has(c.key)) { cell.fill = FILL('FFFEE2E2'); cell.font = { color: { argb: 'FFB91C1C' }, bold: true }; }
     });

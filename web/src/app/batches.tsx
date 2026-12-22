@@ -18,6 +18,8 @@ interface BatchRow {
   batch_status: string;
   id: string;
 }
+interface ImportCertificateType { id: string; code: string; name: string }
+const IMPORT_TYPES = ['STAGE_ACAD', 'STAGE_PRO', 'FORMATION'];
 
 export function Batches() {
   const { can } = useAuth();
@@ -29,6 +31,9 @@ export function Batches() {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(false);
+  const { data: availableTypes } = useAsync<ImportCertificateType[]>((s) => get('/certificate-types', s), []);
+  const [selectedType, setSelectedType] = useState('');
+  const importTypes = (availableTypes ?? []).filter((t) => IMPORT_TYPES.includes(t.code));
   const { lang } = useTranslation();
   const fr = lang === 'fr';
   const steps = fr ? ['Fichier', 'Validation', 'Aperçu', 'Émission'] : ['File', 'Validation', 'Preview', 'Issuance'];
@@ -49,7 +54,8 @@ export function Batches() {
     try {
       const fd = new FormData();
       fd.append('file', f);
-      const r = await api('POST', '/batches', fd);
+      if (!selectedType) throw new ApiError(400, 'IMPORT_TYPE_REQUIRED', fr ? 'Choisissez d’abord le type de certificat.' : 'Choose a certificate type first.');
+      const r = await api('POST', `/batches?certificateTypeCode=${encodeURIComponent(selectedType)}`, fd);
       nav(`/app/lots/${r.id}`);
     } catch (e) {
       setErr(e);
@@ -64,21 +70,25 @@ export function Batches() {
         title={fr ? 'Import en masse' : 'Bulk import'}
         sub={fr ? 'Émettez plusieurs certificats d’un coup à partir d’un gabarit Excel.' : 'Issue many certificates at once from an Excel template.'}
       >
-        {can('csv.import') && (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => download('/import-templates/beneficiaries.xlsx', 'gabarit-import-sangocertchain.xlsx').catch(setErr)}
-          >
-            <Icon name="download" size={18} />
-            {fr ? 'Télécharger le gabarit Excel' : 'Download Excel template'}
-          </button>
-        )}
       </PageHead>
 
       {can('csv.import') && (
         <>
           <Stepper steps={steps} current={1} />
+          <div className="card" style={{ marginBottom: 16 }}>
+            <label htmlFor="batch-certificate-type"><b>{fr ? '1. Choisissez le type de certificat' : '1. Choose the certificate type'}</b></label>
+            <select id="batch-certificate-type" value={selectedType} onChange={(e) => setSelectedType(e.target.value)} style={{ display: 'block', marginTop: 8, maxWidth: 520 }}>
+              <option value="">{fr ? 'Sélectionner un type…' : 'Select a type…'}</option>
+              {IMPORT_TYPES.map((code) => {
+                const type = importTypes.find((t) => t.code === code);
+                return type ? <option key={code} value={code}>{type.name}</option> : null;
+              })}
+            </select>
+            {selectedType && <button type="button" className="btn secondary" style={{ marginTop: 12 }} onClick={() => download(`/import-templates/${selectedType}.xlsx`, `gabarit-${selectedType.toLowerCase()}.xlsx`).catch(setErr)}>
+              <Icon name="download" size={18} /> {fr ? 'Télécharger le gabarit de ce type' : 'Download this type’s template'}
+            </button>}
+            <p className="muted small" style={{ marginBottom: 0 }}>{fr ? 'Chaque lot contient un seul type. Téléchargez son gabarit, puis importez le fichier rempli.' : 'Each batch contains one type. Download its template, then upload the completed file.'}</p>
+          </div>
           <div className="import-grid" style={{ marginBottom: 24 }}>
             <div
               className={`drop ${over ? 'over' : ''}`}
@@ -95,7 +105,7 @@ export function Batches() {
               }}
             >
               <span className="drop-ico"><Icon name="fileCsv" size={30} /></span>
-              <p><strong>{fr ? 'Glissez-déposez votre gabarit Excel rempli' : 'Drag and drop your filled Excel template'}</strong></p>
+              <p><strong>{fr ? 'Glissez-déposez le gabarit rempli pour le type choisi' : 'Drop the completed template for the selected type'}</strong></p>
               <p className="muted small">{fr ? 'ou cliquez pour le sélectionner' : 'or click to select it'}</p>
               <p className="muted small">{fr ? 'Fichier .xlsx — 500 lignes maximum. Rien n’est émis avant votre confirmation.' : '.xlsx file — 500 rows max. Nothing is issued before you confirm.'}</p>
               <ErrorBox e={err} />
@@ -106,7 +116,7 @@ export function Batches() {
                   type="file"
                   accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   hidden
-                  disabled={busy}
+                  disabled={busy || !selectedType}
                   onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])}
                   aria-label="Choisir le gabarit Excel à importer"
                 />

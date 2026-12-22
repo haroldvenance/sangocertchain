@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { checkPlacement, normalizeSource, placementSchema } from '../customdoc.js';
 import { deleteObject, putObject } from '../storage.js';
 import { approveBatch, confirmBatch, CSV_TEMPLATE, uploadBatch } from '../services/batches.js';
-import { buildBatchReport, buildImportTemplate, XLSX_MIME } from '../services/spreadsheet.js';
+import { buildBatchReport, buildImportTemplate, IMPORT_TYPE_CODES, XLSX_MIME } from '../services/spreadsheet.js';
 import { certificateTypeTemplatePdf, createDraft, issueCertificate, previewPdf, rejectCertificate, replaceCertificate, revokeCertificate, submitForApproval, requireValidatedOrg, quotaOk } from '../services/issue.js';
 
 export const dateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format AAAA-MM-JJ attendu').refine((s) => {
@@ -220,13 +220,26 @@ export async function certRoutes(app: FastifyInstance) {
     }));
     return reply.header('content-type', XLSX_MIME).header('content-disposition', 'attachment; filename="gabarit-import-sangocertchain.xlsx"').send(await buildImportTemplate({ orgName, types }));
   });
+  app.get('/import-templates/:typeCode.xlsx', { preHandler: requirePerm('csv.import') }, async (req, reply) => {
+    const orgId = orgOf(req); const typeCode = String((req.params as any).typeCode).toUpperCase();
+    if (!IMPORT_TYPE_CODES.includes(typeCode)) throw E.notFound('Type de certificat');
+    const data = await tx({ orgId }, async (c) => ({
+      types: (await c.query(`SELECT code, name FROM certificate_types WHERE is_active AND (organization_id IS NULL OR organization_id=$1) AND code=$2`, [orgId, typeCode])).rows as { code: string; name: string }[],
+      orgName: (await c.query(`SELECT COALESCE(trade_name, legal_name) AS n FROM organizations WHERE id=$1`, [orgId])).rows[0]?.n as string,
+    }));
+    if (!data.types.length) throw E.notFound('Type de certificat');
+    const name = typeCode.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    return reply.header('content-type', XLSX_MIME).header('content-disposition', `attachment; filename="gabarit-${name}.xlsx"`)
+      .send(await buildImportTemplate({ ...data, typeCode }));
+  });
   app.post('/batches', { preHandler: requirePerm('csv.import') }, async (req, reply) => {
+    const query = parse(z.object({ certificateTypeCode: z.enum(['STAGE_ACAD', 'STAGE_PRO', 'FORMATION']).optional() }), req.query);
     const f = await req.file({ limits: { fileSize: config.limits.xlsxMaxBytes } });
     if (!f) throw E.validation(undefined, 'Fichier requis (gabarit Excel .xlsx).');
     if (/\.(xlsm|xlsb|xltx|xltm)$/i.test(f.filename)) throw E.validation(undefined, 'Les fichiers avec macros ou modèles ne sont pas acceptés : enregistrez au format Excel (.xlsx).');
     if (!/\.(xlsx|xls|csv)$/i.test(f.filename)) throw E.validation(undefined, 'Le fichier doit être un classeur Excel (.xlsx).');
     const buf = await f.toBuffer(); if (f.file.truncated) throw E.validation(undefined, 'Fichier trop volumineux.');
-    return reply.code(201).send(await uploadBatch(orgOf(req), actorOf(req), buf, f.filename));
+    return reply.code(201).send(await uploadBatch(orgOf(req), actorOf(req), buf, f.filename, query.certificateTypeCode));
   });
   app.get('/batches', { preHandler: requirePerm('csv.import', 'certificate.approve') }, async (req) => {
     const orgId = orgOf(req);

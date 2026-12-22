@@ -11,7 +11,7 @@ import { createDraft, issueCertificate, requireValidatedOrg, type Actor } from '
 import { balance } from './ledger.js';
 import { ensureBeneficiary, previewIdentity } from './identity.js';
 import { isValidBirthDate } from '../identity.js';
-import { parseImportWorkbook, XLSX_MIME } from './spreadsheet.js';
+import { IMPORT_TYPE_CODES, parseImportWorkbook, XLSX_MIME } from './spreadsheet.js';
 
 export const CSV_COLUMNS = ['certificate_type_code', 'first_name', 'last_name', 'birth_date', 'email', 'phone', 'external_reference', 'title', 'description',
   'start_date', 'end_date', 'issue_date', 'signatory_name', 'signatory_title', 'grade_or_mention'] as const;
@@ -51,6 +51,7 @@ const rowSchema = z.object({
   start_date: optDate, end_date: optDate, issue_date: date,
   signatory_name: z.string().trim().min(2, 'Signataire requis').max(160), signatory_title: z.string().trim().min(2, 'Fonction du signataire requise').max(160),
   grade_or_mention: optStr,
+  domain: optStr, missions: optStr, academic_institution: optStr, academic_major: optStr, duration: optStr, level: optStr, skills: optStr,
 }).refine((r) => !r.start_date || !r.end_date || r.end_date >= r.start_date, { message: 'La date de fin précède la date de début', path: ['end_date'] });
 
 export interface RowError { field: string; code: string; message: string }
@@ -60,14 +61,15 @@ const isXlsx = (b: Buffer) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && 
 const isOleXls = (b: Buffer) => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
 const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 
-export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filename: string) {
+export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filename: string, selectedTypeCode?: string) {
   const { AppError } = await import('../errors.js');
   if (isOleXls(file)) throw new AppError(400, 'XLSX_INVALID_FORMAT', 'Format Excel ancien (.xls) non pris en charge : enregistrez le fichier au format .xlsx.');
   const xlsx = isXlsx(file);
   if (file.length > (xlsx ? config.limits.xlsxMaxBytes : config.limits.csvMaxBytes)) throw E.validation(undefined, 'Fichier trop volumineux.');
   let records: Record<string, string>[]; let rowNumbers: number[];
+  if (selectedTypeCode && !IMPORT_TYPE_CODES.includes(selectedTypeCode)) throw new AppError(400, 'CSV_TYPE_UNKNOWN', 'Type de certificat invalide.');
   if (xlsx) {
-    ({ records, rowNumbers } = await parseImportWorkbook(file)); // gabarit Excel : n° de ligne = n° de ligne dans Excel
+    ({ records, rowNumbers } = await parseImportWorkbook(file, selectedTypeCode)); // gabarit Excel : n° de ligne = n° de ligne dans Excel
   } else {
     try {
       records = parse(file, { columns: (h: string[]) => h.map((x) => x.trim().toLowerCase().replace(/^\uFEFF/, '')), skip_empty_lines: true, bom: true, relax_column_count: false, trim: true });
@@ -111,7 +113,7 @@ export async function uploadBatch(orgId: string, a: Actor, file: Buffer, filenam
       let normalized: any = null;
       if (parsed.success && !errors.length) {
         normalized = parsed.data;
-        const typeCode = typeIndex.get(fold(normalized.certificate_type_code));
+        const typeCode = selectedTypeCode ?? typeIndex.get(fold(normalized.certificate_type_code));
         if (!typeCode) { status = 'INVALID'; errors.push({ field: 'certificate_type_code', code: 'CSV_TYPE_UNKNOWN', message: 'Type de certificat inconnu.' }); }
         else {
           normalized.certificate_type_code = typeCode; // forme canonique (code) pour la suite du traitement
@@ -212,7 +214,9 @@ export async function processBatchRow(p: { orgId: string; batchId: string; rowId
       const [beneficiaryId, certificateTypeId] = ids.split('|');
       certId = await createDraft(orgId, a, {
         beneficiaryId, certificateTypeId, title: n.title, description: n.description, issueDate: n.issue_date, startDate: n.start_date, endDate: n.end_date,
-        gradeOrMention: n.grade_or_mention, signatoryName: n.signatory_name, signatoryTitle: n.signatory_title, internalReference: n.external_reference });
+        gradeOrMention: n.grade_or_mention, signatoryName: n.signatory_name, signatoryTitle: n.signatory_title, internalReference: n.external_reference,
+        domain: n.domain, missions: n.missions, academicInstitution: n.academic_institution, academicMajor: n.academic_major,
+        duration: n.duration, level: n.level, skills: n.skills });
       await tx({ orgId }, (c) => c.query(`UPDATE issuance_batch_rows SET certificate_id=$2, processing_status='PROCESSING' WHERE id=$1`, [rowId, certId]));
     }
     const st = await tx({ orgId }, async (c) => (await c.query(`SELECT business_status FROM certificates WHERE id=$1`, [certId])).rows[0]?.business_status);
